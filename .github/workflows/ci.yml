@@ -39,7 +39,7 @@ jobs:
           ./tools.sh
           export PATH="$PWD/tools/linux/bin:$PATH"
           cargo clippy --locked --all-targets --features bundle -- -D warnings
-          cargo test --locked --features bundle
+          cargo test --locked --features bundle --no-fail-fast
       - name: Package
         run: ./package.sh
       - name: Start it
@@ -72,10 +72,13 @@ jobs:
           ./tools.sh windows
           export PATH="$PWD/tools/windows/bin:$PATH"
           cargo clippy --locked --all-targets --features bundle -- -D warnings
-          cargo test --locked --features bundle
+          cargo test --locked --features bundle --no-fail-fast
+      # Also after a failed test, so one run shows everything that is wrong.
       - name: Package
+        if: ${{ !cancelled() }}
         run: ./package.sh windows
       - name: Start it
+        if: ${{ !cancelled() }}
         shell: pwsh
         run: .github/start.ps1
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

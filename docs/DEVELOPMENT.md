@@ -271,6 +271,8 @@ Before a release:
   folder next to the destination and moved into place.
 - **End the whole group.** yt-dlp starts itself again and then starts ffmpeg, so
   ending only the process you know leaves the work running.
+- **Windows can't lock a file that was opened only to append.** Open it to read as
+  well. Wine doesn't mind, so only a test on real Windows shows it.
 - **Windows ignores upper and lower case,** so `IMG.JPG` to `IMG.jpg` is the
   same file. Compare with `plan::path_key`.
 - **Check what you download before you run it.** A dropped connection just ends

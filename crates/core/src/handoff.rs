@@ -20,7 +20,8 @@ pub fn claim() -> Option<File> {
 
 fn claim_in(folder: &Path) -> Option<File> {
     std::fs::create_dir_all(folder).ok()?;
-    let lock = File::options().create(true).append(true).open(folder.join("window.lock")).ok()?;
+    // Windows only locks a file that can be read or written, not just added to.
+    let lock = File::options().create(true).read(true).append(true).open(folder.join("window.lock")).ok()?;
     lock.try_lock().ok()?;
     Some(lock)
 }
