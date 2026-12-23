@@ -1986,7 +1986,7 @@ dependencies = [
 
 [[package]]
 name = "laxy-core"
-version = "2.0.0-beta.1"
+version = "2.0.0"
 dependencies = [
  "libc",
  "serde",
@@ -1997,7 +1997,7 @@ dependencies = [
 
 [[package]]
 name = "laxy-toolbox"
-version = "2.0.0-beta.1"
+version = "2.0.0"
 dependencies = [
  "arboard",
  "eframe",

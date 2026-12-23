@@ -3,7 +3,7 @@
 Every release, newest first. Download the app from the
 [releases page](https://github.com/Laxy-VR/LaxyToolbox/releases).
 
-## v2.0.0 · unreleased
+## v2.0.0 · 2026-12-23
 
 **A new app, built from the ground up in Rust.** Everything version 1 could do
 is still here, with a new look. Your settings and presets carry over, and the
@@ -57,7 +57,7 @@ update button in version 1 installs it.
   2 MB).
 
 ### Good to know
-- **Half the download:** about 75 MB, for Windows and Linux. The first start
+- **A smaller download:** about 80 MB, where it was 130. The first start
   unpacks ffmpeg once, so later starts don't have to.
 - **NVIDIA encoding needs driver 610 or newer,** because of ffmpeg 9.1. GTX 900
   and GTX 10 cards can't run that driver, so there the app uses the CPU and

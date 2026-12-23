@@ -31,10 +31,17 @@ fn unpack_in(data: &Path) -> io::Result<()> {
         }
         // What is there is damaged, or of another window that starts right now.
         let _ = fs::remove_dir_all(&folder);
-        if let Err(e) = fs::rename(&work.0, &folder)
-            && !is_complete(&folder)
-        {
-            return Err(e);
+        // A virus scanner on Windows can hold on to new files for a moment.
+        let mut tries = 0;
+        while let Err(e) = fs::rename(&work.0, &folder) {
+            if is_complete(&folder) {
+                break;
+            }
+            tries += 1;
+            if tries > 40 {
+                return Err(e);
+            }
+            std::thread::sleep(Duration::from_millis(250));
         }
     }
     // Those of an earlier version of the app.

@@ -49,7 +49,12 @@ archive=$(fetch "$FFMPEG_URL" "$FFMPEG_SHA256")
 dir=$(mktemp -d)
 trap 'rm -rf "$dir"' EXIT
 if [ "$SYSTEM" = windows ]; then
-    unzip -q "$archive" -d "$dir"
+    if [ "${OS:-}" = Windows_NT ]; then
+        # Git Bash may have no unzip, and its own tar can't read a zip.
+        "$SYSTEMROOT/System32/tar.exe" -xf "$archive" -C "$dir"
+    else
+        unzip -q "$archive" -d "$dir"
+    fi
     mv "$dir"/*/* "$dir"
     cp "$dir"/bin/{ffmpeg,ffprobe}.exe "$dir"/bin/*.dll "$OUT/bin/"
     cp "$(fetch "$QJS_URL" "$QJS_SHA256")" "$OUT/bin/qjs.exe"
