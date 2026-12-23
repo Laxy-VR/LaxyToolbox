@@ -1,0 +1,8 @@
+[env]
+# The encryption library is partly assembly. Its ready made objects save every
+# Windows build from needing an assembler.
+AWS_LC_SYS_PREBUILT_NASM = "1"
+
+# The exe brings Microsoft's C runtime with it: a clean Windows doesn't have it.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

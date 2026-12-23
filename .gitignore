@@ -1,10 +1,7 @@
-__pycache__/
-*.pyc
-.pytest_cache/
-build/
-dist/
-*.spec
-x265_2pass.log*
-build-linux/
-.venv/
-selftest.json
+/target/
+/tools/
+/dist/
+/errors.txt
+/selftest.txt
+/notes.md
+/window.png

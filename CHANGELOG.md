@@ -3,6 +3,67 @@
 Every release, newest first. Download the app from the
 [releases page](https://github.com/Laxy-VR/LaxyToolbox/releases).
 
+## v2.0.0 · unreleased
+
+**A new app, built from the ground up in Rust.** Everything version 1 could do
+is still here, with a new look. Your settings and presets carry over, and the
+update button in version 1 installs it.
+
+### New everywhere
+- **See what you are making.** Compress and Images show the original and the
+  result side by side with a line to drag, made for real with your settings.
+  Compress has a film strip and Audio a waveform, both with handles to trim.
+- **Join files into one,** and keep several parts of one file.
+- **Trim, clip and crop belong to one file** now, with a switch to share the
+  trim and clip between all of them.
+- **Any color** for the app instead of six, and a real settings page: text
+  size, what to do when a name is taken, what happens when a batch is done,
+  the preview, and more.
+- **Open in Laxy's Toolbox** in the right-click menu of your file manager, if
+  you turn it on. Files go to the window that is already open.
+- Finished files only appear when they are complete, so a cancel or an error
+  leaves nothing behind and never costs an older file.
+
+### GIF
+- **An editor.** Put text, pictures, stickers and blur on a loop with the
+  mouse, turn and resize them, and choose when each one shows. Caption bars go
+  above and below the picture. The loop plays while you work, with its real
+  size in bytes.
+- **A new GIF encoder,** made for this app: files are 12 to 31% smaller than
+  with ffmpeg and gifsicle at about the same quality. One **Quality** slider
+  replaces Lossy.
+- **Limit** makes it fit under a size, like 256 KB for a Discord emote.
+- Photos become one GIF, clips join with a crossfade, and **Seamless** fades
+  the end into the start.
+- Pause at the end, fades, how often it plays, round corners, border,
+  see-through background.
+- Save as APNG or as separate PNG files, next to GIF, WebP and MP4.
+
+### Colors, for GIFs and images
+- Thirteen looks, sliders from brightness to hue, a color of their own for the
+  dark and the light parts, sharpness, dark corners, and `.cube` LUTs.
+
+### Compress
+- **Target size** can lower the resolution by itself when the limit is tight,
+  and tries again when a file lands over the limit.
+- **Better size predictions.** They now look at how compressed a video already
+  is. Such a video is no longer blown up towards a size limit either.
+- Audio tracks show the names that OBS gave them.
+- Presets follow Discord's current limits: 20 MB, and 1 GB with Nitro.
+- Subtitles stay in step when you burn them into a trimmed video.
+
+### Download
+- The app now brings the helper that yt-dlp needs for YouTube (QuickJS-ng,
+  2 MB).
+
+### Good to know
+- **Half the download:** about 75 MB, for Windows and Linux. The first start
+  unpacks ffmpeg once, so later starts don't have to.
+- **NVIDIA encoding needs driver 610 or newer,** because of ffmpeg 9.1. GTX 900
+  and GTX 10 cards can't run that driver, so there the app uses the CPU and
+  says why. In return, AV1 on NVIDIA cards also works on Linux now.
+- Copying and pasting files on Linux no longer needs wl-clipboard or xclip.
+
 ## v1.8.0 · 2026-10-04
 - **New: a Linux version.** Every release now also has
   `Laxy.Toolbox-x86_64.AppImage`: one file, like the exe, with ffmpeg

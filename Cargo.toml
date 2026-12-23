@@ -1,0 +1,25 @@
+[workspace]
+resolver = "3"
+members = ["crates/core", "crates/app"]
+
+[workspace.package]
+version = "2.0.0-beta.1"
+edition = "2024"
+license = "MIT"
+
+# Dependencies are optimized even in dev builds, or image decoding and text
+# layout make the debug app feel slower than the release.
+[profile.dev.package."*"]
+opt-level = 2
+
+# And the core, for its GIF encoder.
+[profile.dev.package.laxy-core]
+opt-level = 2
+
+# Packing the tools takes minutes without it, see crates/app/build.rs.
+[profile.release.package.zstd-sys]
+opt-level = 3
+
+[profile.release]
+lto = "thin"
+strip = true

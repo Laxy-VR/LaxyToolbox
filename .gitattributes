@@ -1,0 +1,5 @@
+# Scripts have to keep their line endings on Windows too.
+* text=auto eol=lf
+*.png binary
+*.ico binary
+*.ttf binary

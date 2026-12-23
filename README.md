@@ -2,9 +2,9 @@
 
 Compress videos, make GIFs, convert images and audio, and download videos
 from links, all in batches. One portable app for Windows and Linux: no
-installer, no Python, no ffmpeg to set up.
+installer, and nothing else to set up.
 
-![Laxy's Toolbox with a mixed batch in the queue](docs/screenshot.png)
+![The GIF editor with a text on a clip](docs/gif.png)
 
 ## Download
 
@@ -14,17 +14,16 @@ installer, no Python, no ffmpeg to set up.
    [latest release](https://github.com/Laxy-VR/LaxyToolbox/releases/latest).
 2. Put it anywhere (Desktop, Documents, a USB stick) and double click it.
 
-Runs on 64 bit Windows 10 and 11. A graphics card is optional: when one
-works, the app offers it for much faster encodes.
+Runs on 64 bit Windows 10 and 11.
 
 > **Windows SmartScreen** may warn about an unknown app, because the exe is
 > not code signed. Click **More info**, then **Run anyway**.
 >
-> **Antivirus:** some scanners flag unsigned apps like this one with generic
-> detections, because the exe unpacks Python and ffmpeg when it starts. The
-> exe is built in the open by GitHub Actions from the tagged source, and the
-> release page lists its SHA256 checksum, so you can confirm your copy is the
-> real one: run `Get-FileHash .\Laxy.Toolbox.exe` in PowerShell and compare.
+> **Antivirus:** some scanners flag unsigned apps with generic detections.
+> The exe is built in the open by GitHub Actions from the tagged source, and
+> the release page lists its SHA256 checksum, so you can confirm that your
+> copy is the real one: run `Get-FileHash .\Laxy.Toolbox.exe` in PowerShell
+> and compare.
 
 ### Linux
 
@@ -35,257 +34,259 @@ works, the app offers it for much faster encodes.
    double click it.
 
 Runs on 64 bit Linux from about 2022 on (Ubuntu 22.04, Debian 12, Fedora 36
-and newer), on both Wayland and X11. ffmpeg comes inside the AppImage, as on
-Windows. NVIDIA GPU encoding (H.265 and H.264) works with the proprietary
-driver installed; AV1 encodes on the CPU on Linux, because the bundled ffmpeg
-build has no AV1 NVENC encoder.
-Optional extras: **wl-clipboard** (Wayland) or **xclip** (X11) lets
-*Copy file* put real files on the clipboard.
+and newer), on Wayland (through XWayland) and X11. To check your download,
+compare `sha256sum Laxy.Toolbox-x86_64.AppImage` with the checksum on the
+release page.
 
-To check your download, compare `sha256sum Laxy.Toolbox-x86_64.AppImage`
-with the checksum on the release page.
+### Graphics cards
+
+A graphics card is optional. When one works, Compress offers it for much
+faster encodes: NVIDIA, AMD or Intel, each only after a real test encode on
+your computer. NVIDIA needs **driver 610 or newer**. GTX 900 and GTX 10
+cards can't run that driver, so there the app uses the CPU, and says so.
 
 ### Updates
 
-**Updates:** the app checks for a new version when it starts. When one is
-out, the version label in the header turns into an update button. Click it
-and the app downloads the new version, checks it against the published
-checksum, replaces itself, and restarts.
+The app looks for a new version when it starts (you can turn that off).
+Click the notice and it downloads the new version, checks it against the
+published checksum, replaces itself, and starts again. Settings and presets
+from version 1 carry over.
 
-## What it does
+## The window
 
-| Tab | In short |
+The tools are on the left, your files in the middle, and the settings of the
+open tool on the right. Add files with the buttons, by dragging them in, or
+with Ctrl+V. One queue holds videos, GIFs, images and audio together; every
+tool works on the files it can use and leaves the rest alone.
+
+**Above the queue you see what you are making:**
+
+| Tool | What it shows |
 |---|---|
-| 🎬 **Compress** | Shrink videos with H.265, AV1, or H.264: best quality, under a size limit, or split into parts |
-| 🎞 **GIF** | Turn a clip into a GIF, an animated WebP, or an MP4 loop |
-| 🖼 **Images** | Convert photos to WebP, AVIF, JPEG, or PNG, optionally under a size cap |
-| 🎵 **Audio** | Extract or convert audio to MP3, M4A, Opus, FLAC, or WAV |
-| 🌐 **Download** | Save videos or audio from YouTube, Twitter, and most other sites |
+| **Compress** | The original and the result side by side, with a line to drag between them. The result is a real piece, made with your settings. Under it is a film strip with handles to trim. |
+| **GIF** | The editor: the finished loop plays with its real size in bytes, and you place text, pictures and blur on it with the mouse. |
+| **Images** | The original and the result side by side, with their real sizes. |
+| **Audio** | The waveform, with handles to trim. |
 
-Add files with **Add files**, **Add folder**, drag and drop, or Ctrl+V. One
-queue can hold videos, images, and audio together; each tab only processes
-its own kind of file and leaves the rest alone.
+One button next to *Add files* hides or shows it, and the app remembers that.
 
-### 🎬 Compress
+![A video before and after, with the line between them](docs/compress.png)
 
-**Three modes**
-- **Best quality** reads each video and picks settings for the smallest file
-  with no visible quality loss, and predicts the output size.
-- **Target size** fits every file under a limit, such as 500 MB for Discord
-  Nitro. A video that already fits at full quality is never inflated to fill
-  the limit, and any result that lands over it is flagged.
-- **Split to fit** cuts long videos into parts that each fit under the limit
-  (pick the number of parts, or leave it on Auto).
+## The tools
 
-**Codec and hardware:** H.265 (recommended), AV1 (smallest files, needs a
-fairly modern device to play), or H.264 (plays on everything). Encode on the
-CPU (best quality per megabyte) or on an NVIDIA, AMD, or Intel graphics card
-(much faster). A graphics card is only offered after a real test encode
-proves it works on your machine.
+### Compress
 
-**Everyday settings:** a quality slider, audio (copy untouched, AAC,
-**Boost quiet audio**, or **Remove audio**), resolution, and **Trim** with
-live previews of the first and last frame you keep. **Cut only** trims
-instantly without re-encoding (cut points snap to the nearest keyframe).
+**Three ways to decide on a size**
+- **Best quality** reads the video, picks settings for a small file that
+  looks the same, and predicts its size.
+- **Target size** stays under a limit, such as 20 MB for Discord or 1 GB with
+  Nitro. When the limit is too tight for the original resolution, it goes
+  down to one that still looks sharp (you can turn that off). A video that
+  already fits at full quality is never inflated to fill the limit.
+- **Split to fit** cuts a long video into parts that each stay under the
+  limit. Pick how many, or leave it on Auto.
 
-**Behind the Advanced toggle**
-- Encoding speed preset and frame rate
-- **Crop:** remove black bars automatically, vertical 9:16 for Shorts and
-  TikTok, or square 1:1
-- **Rotate or flip** videos recorded sideways
-- **Burn in subtitles:** a matching .srt, .ass, or .vtt next to each video is
-  found automatically, or pick a file
-- **Denoise** grainy footage, which also makes it compress far better
-- **Speed** from 0.25x to 4x, with the audio retimed to match
-- **Audio track:** keep one track or mix them all, for recordings with
-  separate tracks (OBS game and mic). Only appears when a queued file has
-  more than one.
-- **Test a 5s sample** encodes five seconds from the middle of the selected
-  video with the current settings and opens it, so you can judge the quality
-  before a long encode.
+**Codec:** H.265 (recommended), AV1 (smallest, for fairly modern devices) or
+H.264 (plays on everything).
 
-**Handled for you:** interlaced video is deinterlaced, 10 bit and HDR video
-keeps its color on H.265 and AV1 (and is tone mapped properly otherwise),
-and portrait phone videos keep their shape.
+**Trim** with the handles on the film strip, or type the times. *Keep another
+part* keeps several pieces of one video and puts them behind each other.
+**Join all files into one** does that with the whole queue; files with
+another shape get black bars. **Cut only** trims without re-encoding, which
+is instant and lossless, but the cuts snap to the nearest keyframe.
 
-### 🎞 GIF
+**Test 5 seconds** makes a sample from the middle and opens it.
 
-- Pick the clip with a two handle slider, with live previews of its first
-  and last frame, or type a start time and length.
-- Save as **GIF**, **animated WebP** (much smaller), or a silent
-  **MP4 loop** (smallest).
-- **Size:** cap the height (480p by default, never upscales), keep the
-  original, or type exact pixels (leave one side blank to keep the shape).
-- **Frame rate**, **speed** (0.25x to 4x), and **direction**: forward,
-  reverse, or boomerang.
-- For GIF output: dithering, **palette size** (256, 128, or 64 colors), and
-  **Lossy** compression (gifsicle) that makes GIFs another 30 to 60% smaller,
-  at three strengths.
-- **Skip still frames** drops frames where nothing moves, which shrinks
-  screen recordings a lot.
-- Existing GIFs can be added and shrunk too.
+**Under advanced:** encoding speed, frame rate, playback speed (0.25x to 4x),
+crop (black bars, 9:16, 1:1, or a box that you draw), rotate or flip,
+denoise, subtitles burned into the picture (.srt, .ass or .vtt), and which
+audio track to keep, by the names OBS gave them, or all of them mixed.
 
-### 🖼 Images
+**Handled for you:** interlaced video is deinterlaced, HDR and 10 bit stay as
+they are in H.265 and AV1 and are tone mapped properly otherwise, and phone
+videos keep their shape.
 
-- Convert PNG, JPEG, WebP, BMP, TIFF, AVIF, and iPhone HEIC photos to
-  **WebP**, **AVIF**, **JPEG**, or **PNG**.
-- Three quality levels: High, Balanced, and Small (PNG is always lossless).
-- **Max size** keeps lowering the quality, then shrinking the picture, until
-  the file fits: under 10 MB, 1 MB, 512 KB (Discord stickers), or 256 KB
-  (Discord emoji).
-- **Resize** by 2x, 1.5x, or 0.5x, or cap the height at 2160p, 1080p, or
-  720p (caps never upscale).
-- **Rotate or flip**, and **Strip metadata** to remove camera details and
-  GPS location before sharing.
-- Transparency is kept in WebP and PNG, and placed on white (not black) for
-  JPEG and AVIF.
+### GIF
 
-### 🎵 Audio
+**The clip:** any part of a video, several parts behind each other, the whole
+queue joined into one with a crossfade, or a set of photos that become one
+GIF. Existing GIFs can be edited and made smaller too.
 
-- Extract the audio from videos, or convert audio files (MP3, M4A, AAC, WAV,
-  FLAC, OGG, Opus, WMA).
-- Save as **MP3** (plays everywhere), **M4A**, **Opus** (smallest),
-  **FLAC** or **WAV** (lossless), or **Copy original** (the untouched track:
-  instant, zero quality loss).
-- Choose the bitrate for MP3, M4A, and Opus: 256k, 192k, or 128k.
-- **Trim** a section, change the **speed** (1.5x for voice memos), pick or
-  mix **tracks**, and **Normalize volume** to even out quiet or harsh
-  recordings.
+**On the picture:** text in any font on your computer, pictures, stickers and
+other GIFs, and boxes that blur, pixelate or cover something. Drag them
+around, resize and turn them, and choose when each one shows. There are also
+caption bars, above and below the picture.
 
-### 🌐 Download
+**Quality and size**
+- One **Quality** slider. The app has its own GIF encoder, which compares
+  every pixel with the original and leaves out only what you would not see.
+  In our tests its files were 12 to 31% smaller than those of ffmpeg with
+  gifsicle at about the same measured quality. It works best on film and
+  animation.
+- **Limit** makes it again until it fits, for example under 256 KB for a
+  Discord emote or 512 KB for a sticker.
+- **Size** as a maximum height, an emote or sticker size, or any width and
+  height you type.
 
-- Paste a link. Pressing Ctrl+V anywhere in the app with a link copied jumps
-  straight here.
-- Cap the resolution (2160p, 1080p, or 720p) or take the best available,
-  download **Audio only** as MP3, or grab a **Whole playlist**.
-- **Cookies:** if a site only offers low quality or wants you to sign in,
-  pick a browser you are signed in with (Firefox works most reliably). Only
-  that browser's cookies are read, only for the download.
-- Downloads go to your **Save to** folder (or your Downloads folder when it
-  is empty) and join the queue. They are not compressed automatically, since
-  sites already compress their videos; right click one and choose
-  **Queue for compression** to include it.
-- The downloader, [yt-dlp](https://github.com/yt-dlp/yt-dlp), is fetched on
-  first use and keeps itself up to date. DRM protected videos can't be
-  downloaded.
+**Playback:** frame rate, speed, how often it plays, a pause at the end, fades
+from and to black, and the direction: forward, reverse, boomerang, or
+**seamless**, which fades the end into the start.
 
-### Around the queue
+**Edges:** round corners, a border, and a see-through background (pick the
+color from the picture).
 
-- Every ready file shows a **predicted output size**, and the status bar
-  shows the batch total, before you start.
-- Live progress with encode speed and time remaining, also shown on the
-  taskbar button. The taskbar flashes when a batch finishes, and your PC
-  won't fall asleep mid encode.
-- Finished files show how much smaller (or larger) they came out. Hover a
-  failed file to read why, in plain words.
-- **Presets:** one click setups (Discord under 500 MB, Discord under 10 MB,
-  Archive top quality, Smallest file with AV1), and **Save preset** for your
-  own.
-- The app asks before replacing files that already exist, and never writes
-  over a file that is in the queue.
-- Drag files to reorder the queue.
-- The ⚙ button picks an **accent color** (purple, blue, green, teal, rose,
-  or amber) and shows the About section.
+**Save as** GIF, animated WebP (much smaller), a silent MP4 loop (smallest),
+APNG (every color, soft edges), or every frame as a PNG.
 
-**Right click a file** to:
-- **Open** it, **Reveal in folder**, or **Copy file** to paste the result
-  straight into Discord or Explorer
-- **Trim this file** or **Crop this file** (drag a box on a real frame).
-  These apply to that one file and win over the shared settings.
-- **Save a frame** as a full resolution PNG next to the video
-- Move it up or down, or remove it from the queue
+### Images
 
-Double click a finished file to open it.
+Convert PNG, JPEG, WebP, BMP, TIFF, AVIF and iPhone HEIC photos to WebP,
+AVIF, JPEG or PNG. Set a size limit and it lowers the quality, then the
+size of the picture, until the file fits. Resize, crop, rotate, and strip
+the metadata (camera, date and GPS location) before you share a photo.
+Transparency stays in WebP and PNG, and becomes white in JPEG and AVIF.
 
-**Keyboard shortcuts**
+### Colors, for GIFs and images
 
-| Keys | Action |
+Thirteen looks to start from (teal and orange, faded film, grayscale and
+more), sliders for brightness, contrast, shadows, highlights, fade, warmth,
+tint, saturation, hue and sharpness, a color of their own for the dark and
+the light parts, dark corners, and **LUTs**: `.cube` files with a color style
+from a video editor or the internet.
+
+### Audio
+
+Take the audio out of videos, or convert audio files, to MP3, M4A, Opus
+(smallest), FLAC or WAV (lossless), or **Copy original** (the untouched
+track, instantly). Trim, join, change the speed, pick or mix tracks, and even
+out the volume.
+
+### Download
+
+Paste a link from YouTube, Twitter or most other sites. Pick a maximum
+resolution, only the audio as MP3, or a whole playlist. If a site only gives
+low quality or wants you to sign in, pick a browser under **Cookies** that
+you are signed in with; only that browser's cookies are read, and only for
+the download.
+
+Downloads go to your **Save to** folder, or your Downloads folder when that
+is empty, and join the queue. They are left as they are, because sites
+already compress their videos. To do more with one, right click it and choose
+**Use in the other tools**. Videos with DRM can't be downloaded.
+
+## Around the queue
+
+- Every file shows its **predicted size**, and the bar at the bottom the
+  total, before you start.
+- **Trim, clip and crop belong to one file.** *Same for every file* changes
+  that for trim and clip.
+- Finished files only appear when they are really finished: a cancel or an
+  error leaves nothing behind and never costs you an older file.
+- Progress also shows on the taskbar button. When a batch is done while you
+  are doing something else, the app says so.
+- **Presets** come with a few for Discord and archiving, and save your own.
+- Double click a finished file to open it. **Right click** to open it, show
+  it in its folder, copy it (to paste into Discord, for example), or crop it.
+- The picture button under the film strip saves the frame you see as a PNG.
+
+### Settings
+
+Any color for the app, the text size, what to do when a file name is taken
+(ask, keep both, replace), what happens when a batch is done (show the files,
+play a sound, a notification), the preview, a place in the right-click menu
+of your file manager, and the look for updates. *Reset everything* puts it
+all back, except your presets.
+
+### Keyboard
+
+| Keys | What they do |
 |---|---|
 | Ctrl+O | Add files |
-| Ctrl+V | Add copied files or folders, or paste a copied link into the Download tab |
+| Ctrl+V | Add copied files, put a copied picture on a GIF, or paste a link into Download |
 | Enter | Start |
-| Delete | Remove the selected file |
-| Alt+Up, Alt+Down | Move the selected file up or down |
-| Esc | Close the settings panel |
+| Up, Down | Select another file |
+| Alt+Up, Alt+Down | Move the file up or down (or drag it) |
+| Delete | Remove the file from the queue |
+| Left, Right | One step in time under a video or waveform, with Shift a second |
+| I, O | Start and end of the trim, at the line |
+| Esc | Close the settings |
+
+In the GIF editor: Space plays and pauses, the arrows move the selected text
+or picture (Shift for bigger steps), Delete removes it, and Esc lets go of it.
 
 ## Where your files go
 
-Leave **Save to** empty to save each result next to its source, or pick a
+Leave **Save to** empty to save each result next to its original, or pick a
 folder for everything.
 
-| Job | Output name |
+| Job | Name |
 |---|---|
-| Compress | `clip_h265.mp4` (or `_av1`, `_h264`, after the codec used) |
+| Compress | `clip_h265.mp4`, `clip_av1.mp4` or `clip_h264.mp4` |
 | Split to fit | `clip_part1_h265.mp4`, `clip_part2_h265.mp4`, … |
-| Cut only | `clip_cut.mkv` (keeps the original format) |
-| GIF | `clip.gif`, `clip.webp`, or `clip_loop.mp4` |
-| Images | `photo.webp`, `photo.avif`, `photo.jpg`, or `photo.png` |
-| Audio | `clip.mp3`, `.m4a`, `.ogg` (Opus), `.flac`, or `.wav` |
-| Save a frame | `clip_frame_12.5s.png`, next to the video |
-| Download | the video's title, such as `My video.mp4` |
+| Cut only | `clip_cut.mkv` (keeps the format) |
+| GIF | `clip.gif`, `clip.webp`, `clip_loop.mp4`, `clip.png` (APNG) or the folder `clip_frames` |
+| Images | `photo.webp`, `photo.avif`, `photo.jpg` or `photo.png` |
+| Audio | `clip.mp3`, `.m4a`, `.ogg` (Opus), `.flac` or `.wav` |
+| Several files in one | `_joined` after the name of the first, like `clip_joined_h265.mp4` |
+| Download | the title of the video |
 
-Converting to the same format in the same folder adds `_laxy`
-(`photo_laxy.jpg`). When a name is already taken by another file in the
-batch or the queue, `_2`, `_3` and so on are added. With **Copy original**
-on the Audio tab, the extension follows the track's own format (`.m4a` for
-AAC, for example).
+A file that would land on its own original gets `_laxy` in its name, and two
+results with the same name get `_2`, `_3` and so on.
 
-## Privacy and your data
+## Privacy
 
-The app only goes online for two things:
-- **The update check:** at startup it asks GitHub for the latest release.
-  Nothing is downloaded unless you click the update button.
-- **Downloads:** the first time you use the Download tab, it fetches yt-dlp
-  from its official GitHub releases and checks it against the published
-  checksum. yt-dlp then contacts the sites you download from, and updates
-  itself about once a week.
+The app goes online for two things:
+- **Updates:** at the start it asks GitHub for the latest release. It only
+  downloads something when you say so.
+- **Downloads:** the first time you use that tool it gets
+  [yt-dlp](https://github.com/yt-dlp/yt-dlp) from its GitHub releases, checks
+  it, and looks for a newer one about once a week. yt-dlp then talks to the
+  site you download from.
 
-There are no accounts, no analytics, and no tracking.
+There are no accounts, no analytics and no tracking.
 
 | What | Windows | Linux |
 |---|---|---|
-| Settings, window size, saved presets | `%USERPROFILE%\.laxy_compressor.json` | `~/.config/LaxyToolbox/config.json` |
-| The downloader, the last download log, the error log | `%LOCALAPPDATA%\LaxyCompressor\` | `~/.local/share/LaxyToolbox/` |
+| Settings and presets | `%USERPROFILE%\.laxy_compressor.json` | `~/.config/LaxyToolbox/config.json` |
+| ffmpeg (unpacked at the first start, about 200 MB), yt-dlp and the logs | `%LOCALAPPDATA%\LaxyCompressor\` | `~/.local/share/LaxyToolbox/` |
 
-**Uninstall:** delete the exe or AppImage, and optionally those two
-locations.
+**To uninstall,** turn off the right-click menu in the settings if you used
+it, delete the app, and those two if you want.
 
-## FAQ
+## Questions
 
-- **A download failed or came out low quality.** The downloader updates
-  itself automatically, and the app shows the resolution that actually
-  arrived. If a site keeps serving low quality (often stuck at 360p), it
-  distrusts your network: set **Cookies** on the Download tab to a browser
-  you are signed in with, or retry later. The full log of the last download
-  is `last_download.log` in `%LOCALAPPDATA%\LaxyCompressor\`.
-- **The GPU option is missing.** On first launch the app verifies each GPU
-  brand (NVIDIA, AMD, Intel) with a real test encode. Brands that fail (no
-  such card, or a very old driver) are hidden, and everything runs on the
-  CPU instead.
-- **Compressing a downloaded video makes it bigger.** Videos from sites are
-  already heavily compressed, and the note under the settings says so.
-  Compress your own recordings for real savings.
-- **My GIF is still too big.** In order of impact: save as WebP or MP4 loop
-  instead, turn on Lossy, lower the frame rate or size, and use Skip still
-  frames for screen recordings. If it must be a .gif, Strong lossy plus 128
-  colors squeezes hardest.
-- **Updating failed.** The app opens the release page instead, so you can
-  download the new exe yourself. This happens when it can't replace its own
-  file, for example when the exe sits in a folder that needs administrator
-  rights, such as Program Files.
-- **Something went wrong.** Hover the failed file for the reason. To report
-  a bug, [open an issue](https://github.com/Laxy-VR/LaxyToolbox/issues) and
-  attach `errors.log` (and `last_download.log` for download problems) from
-  `%LOCALAPPDATA%\LaxyCompressor\`.
+- **The GPU option is missing.** The card or its driver failed the test
+  encode, so the CPU does the work. For NVIDIA, update to driver 610 or
+  newer.
+- **Compressing a downloaded video makes it bigger.** It is already
+  compressed about as far as it goes; the line under the settings says so.
+  Compress your own recordings instead.
+- **My GIF is still too big.** Set a **Limit** and the app finds the best
+  that fits. By hand, a shorter clip, a lower height and fewer frames per
+  second help most. WebP or an MP4 loop is far smaller than any GIF.
+- **A download failed or came out in low quality.** The site probably doesn't
+  trust your connection. Pick a browser under **Cookies**, or try again
+  later. `last_download.log` has the whole story.
+- **Updating failed.** Download the new version from the release page. It
+  happens when the app sits in a folder it may not write to, such as Program
+  Files.
+- **It doesn't start, or closes by itself.** `errors.log` in the folder in the
+  table above says why.
+- **Something else went wrong.** Hover over the failed file for the reason.
+  To report a bug, [open an issue](https://github.com/Laxy-VR/LaxyToolbox/issues)
+  and attach `errors.log` from the folder in the table above.
 
-## Building from source
+## Building it yourself
 
-The app is Python 3.10 with CustomTkinter, packaged with PyInstaller into
-one exe on Windows (`build.ps1`) and one AppImage on Linux (`build.sh`). Setup, tests, the release process, and the architecture are in
-[docs/DEVELOPMENT.md](docs/DEVELOPMENT.md). Version history is in
-[CHANGELOG.md](CHANGELOG.md).
+The app is written in Rust with [egui](https://github.com/emilk/egui). See
+[docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) for the setup, the tests and how it
+is put together, and [CHANGELOG.md](CHANGELOG.md) for the history.
 
 ## License
 
-MIT, see [LICENSE](LICENSE). The exe and the AppImage include third party
-software under its own licenses, listed in [THIRD_PARTY.md](THIRD_PARTY.md).
+MIT, see [LICENSE](LICENSE). The app comes with software by others under its
+own licenses, listed in [THIRD_PARTY.md](THIRD_PARTY.md).
+
+The clip in the pictures above is from *Big Buck Bunny*, (c) Blender
+Foundation, [peach.blender.org](https://peach.blender.org),
+[CC BY 3.0](https://creativecommons.org/licenses/by/3.0/).
