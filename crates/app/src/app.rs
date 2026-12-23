@@ -1312,6 +1312,14 @@ pub fn crop_box(area: Rect, width: u32, height: u32) -> CropBox {
     CropBox { w, h, x, y }
 }
 
+/// Whether all of a window in the middle of the screen can be seen. On most
+/// laptops the start button would be behind the taskbar.
+fn fits(window: Vec2, screen: Vec2) -> bool {
+    // Its title bar and the taskbar, and as much above it.
+    const AROUND: Vec2 = vec2(0.0, 130.0);
+    (screen - window - AROUND).min_elem() >= 0.0
+}
+
 impl App {
     /// The last thing that happens: keep the settings, end everything.
     fn close(&mut self) {
@@ -1333,6 +1341,13 @@ impl App {
 
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx();
+        if ctx.cumulative_frame_nr() == 0
+            && let Some(screen) = ctx.input(|i| i.viewport().monitor_size)
+            && !fits(ctx.content_rect().size(), screen)
+        {
+            ctx.send_viewport_cmd(ViewportCommand::Maximized(true));
+        }
         self.show(ui);
     }
 
@@ -1369,6 +1384,16 @@ impl eframe::App for App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_window_that_is_too_tall_for_a_laptop_is_noticed() {
+        let window = vec2(1240.0, 800.0);
+        assert!(fits(window, vec2(1920.0, 1080.0)));
+        // The same screen at 125% and 150%, and a small one.
+        for screen in [vec2(1536.0, 864.0), vec2(1280.0, 720.0), vec2(1366.0, 768.0)] {
+            assert!(!fits(window, screen), "{screen}");
+        }
+    }
 
     #[test]
     fn a_drawn_crop_is_even_and_inside_the_picture() {

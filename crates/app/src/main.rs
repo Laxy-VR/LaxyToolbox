@@ -95,6 +95,8 @@ fn main() {
             .with_icon(icon)
             .with_inner_size([width.max(980.0), height.max(620.0)])
             .with_min_inner_size([980.0, 620.0]),
+        // Linux desktops find a good place themselves.
+        centered: cfg!(windows),
         // The app sorts these out itself, see `raw_input_hook`.
         clipboard_shortcuts: false,
         // winit can't receive dropped files on native Wayland, and it would pick
