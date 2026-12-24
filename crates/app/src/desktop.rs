@@ -211,8 +211,8 @@ mod platform {
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::Shell::{ITaskbarList3, TBPF_NOPROGRESS, TaskbarList};
     use windows::Win32::UI::WindowsAndMessaging::{
-        GetSystemMetrics, ICON_BIG, IMAGE_ICON, LR_SHARED, LoadImageW, MB_ICONASTERISK, SM_CXICON,
-        SendMessageW, WM_SETICON,
+        GCLP_HICON, GetSystemMetrics, ICON_BIG, IMAGE_ICON, IsWindowVisible, LR_SHARED, LoadImageW,
+        MB_ICONASTERISK, SM_CXICON, SendMessageW, SetClassLongPtrW, WM_SETICON,
     };
     use windows::core::{HSTRING, PCWSTR};
 
@@ -267,8 +267,10 @@ mod platform {
         }
     }
 
-    /// The icon in the taskbar. eframe only sets it when it draws a window that is
-    /// already active, and until then there is an empty one.
+    /// The icon in the taskbar, which asks for it when the window appears. A window
+    /// that is still busy starting doesn't answer, and then the one of its class
+    /// counts, which winit leaves empty. Setting it on a visible window makes the
+    /// taskbar ask again.
     fn set_icon(window: HWND) {
         // SAFETY: plain system calls. Icon 1 is what build.rs put in the program.
         unsafe {
@@ -276,6 +278,13 @@ mod platform {
             let side = GetSystemMetrics(SM_CXICON);
             let icon = LoadImageW(Some(program.into()), PCWSTR(1 as _), IMAGE_ICON, side, side, LR_SHARED);
             if let Ok(icon) = icon {
+                SetClassLongPtrW(window, GCLP_HICON, icon.0 as isize);
+                for _ in 0..100 {
+                    if IsWindowVisible(window).as_bool() {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
                 SendMessageW(window, WM_SETICON, Some(WPARAM(ICON_BIG as usize)), Some(LPARAM(icon.0 as isize)));
             }
         }

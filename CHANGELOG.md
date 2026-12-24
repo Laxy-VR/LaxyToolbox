@@ -51,7 +51,6 @@ Every release, newest first. Download the app from the
   says so.
 - Joined files with a mono sound, like most microphones, came out a bit softer.
 - Hundreds of photos in the GIF tool made the window freeze.
-- Windows: the taskbar showed an empty icon until you clicked the window.
 
 ## v2.0.0 · 2026-12-24
 
