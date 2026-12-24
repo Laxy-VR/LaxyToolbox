@@ -66,6 +66,8 @@ pub struct Info {
     pub audio_tracks: u32,
     /// What the recorder called each of them; empty when it said nothing.
     pub audio_names: Vec<String>,
+    /// How many channels each of them has.
+    pub audio_channels: Vec<u32>,
     /// iPhone photos are a grid of small pictures. This is the stream group
     /// that puts them together; read as a plain stream you get one tile.
     pub tile_group: Option<u32>,
@@ -77,6 +79,11 @@ impl Info {
     /// An animation that was made to loop, like a GIF.
     pub fn is_loop(&self) -> bool {
         matches!(self.video_codec.as_deref(), Some("gif" | "apng" | "webp_anim"))
+    }
+
+    /// The size of its picture, or of the box that is cut out of it.
+    pub fn shape(&self, crop: Option<CropBox>) -> (u32, u32) {
+        crop.map_or((self.width, self.height), |c| (c.w, c.h))
     }
 
     /// Old TV captures and some camcorders; needs deinterlacing before encoding.
@@ -118,7 +125,7 @@ pub fn detect_crop(path: &Path, duration: f64) -> Option<CropBox> {
             let end = rest.find(|c: char| !c.is_ascii_digit() && c != ':').unwrap_or(rest.len());
             let sides: Vec<u32> = rest[..end].split(':').filter_map(|n| n.parse().ok()).collect();
             let &[w, h, x, y] = sides.as_slice() else { return None };
-            Some(CropBox { w, h, x, y })
+            Some(CropBox { w, h, x, y, turn: 0.0 })
         })?;
         Some(found).filter(|c| c.w > 0 && c.h > 0)
     };
@@ -231,12 +238,13 @@ fn parse(json: &[u8]) -> Result<Info, String> {
         field_order: text(video, "field_order"),
         audio_tracks: of_type("audio").count() as u32,
         audio_names: of_type("audio").map(track_name).collect(),
+        audio_channels: of_type("audio").map(|a| number(&a["channels"]).unwrap_or(2.0) as u32).collect(),
         still: false,
     })
 }
 
 /// The arguments that run a picture through `chain`, putting tiles together.
-pub fn picture_filter(tiles: Option<u32>, chain: &str) -> Vec<String> {
+fn picture_filter(tiles: Option<u32>, chain: &str) -> Vec<String> {
     match tiles {
         Some(group) => {
             let chain = if chain.is_empty() { "null" } else { chain };
@@ -259,8 +267,12 @@ pub fn frame_png(path: &Path, tiles: Option<u32>, seconds: f64, max_side: Option
         format!(r"scale=min({side}\,iw):min({side}\,ih):force_original_aspect_ratio=decrease")
     });
     cmd.arg("-i").arg(path).args(picture_filter(tiles, &scale)).args(["-frames:v", "1"]);
-    cmd.args(["-f", "image2pipe", "-vcodec", "png", "-"]);
-    let png = tools::output(&mut cmd, Duration::from_secs(10)).ok()?.stdout;
+    cmd.args(["-f", "image2pipe", "-vcodec", "png"]);
+    if max_side.is_some() {
+        // Only to look at, so packing it well is a waste of time.
+        cmd.args(["-compression_level", "1"]);
+    }
+    let png = tools::output(cmd.arg("-"), Duration::from_secs(10)).ok()?.stdout;
     (!png.is_empty()).then_some(png)
 }
 
@@ -271,8 +283,21 @@ pub struct Movie {
     pub fps: f64,
     /// What it is in the file, when it was read smaller.
     pub size: (u32, u32),
-    /// RGBA, one after another.
-    pub frames: Vec<Vec<u8>>,
+    /// RGBA, one frame after another.
+    pixels: Vec<u8>,
+    /// Whether anything in the first one is see-through.
+    pub clear: bool,
+}
+
+impl Movie {
+    pub fn frames(&self) -> usize {
+        self.pixels.len() / (self.width * self.height * 4)
+    }
+
+    pub fn frame(&self, n: usize) -> &[u8] {
+        let bytes = self.width * self.height * 4;
+        &self.pixels[n * bytes..][..bytes]
+    }
 }
 
 /// Every frame of a loop of about `seconds`. A big one is read smaller, so it
@@ -287,9 +312,12 @@ pub fn movie(path: &Path, fps: f64, seconds: f64) -> Option<Movie> {
     cmd.args(["-v", "error", "-i"]).arg(path);
     cmd.args(["-vf", &format!("fps={fps},scale={width}:{height},format=rgba")]);
     cmd.args(["-frames:v", "2000", "-f", "rawvideo", "-"]);
-    let raw = tools::output(&mut cmd, Duration::from_secs(60)).ok()?.stdout;
-    let frames: Vec<_> = raw.chunks_exact(width * height * 4).map(<[u8]>::to_vec).collect();
-    (!frames.is_empty()).then_some(Movie { width, height, fps, size: (info.width, info.height), frames })
+    let mut pixels = tools::output(&mut cmd, Duration::from_secs(60)).ok()?.stdout;
+    let bytes = width * height * 4;
+    pixels.truncate(pixels.len() / bytes * bytes);
+    pixels.shrink_to_fit();
+    let clear = pixels.get(..bytes)?.as_chunks::<4>().0.iter().any(|pixel| pixel[3] < 255);
+    Some(Movie { width, height, fps, size: (info.width, info.height), pixels, clear })
 }
 
 #[cfg(test)]

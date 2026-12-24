@@ -2,12 +2,14 @@
 
 use crate::desktop::{self, Tell};
 use crate::loops::LoopView;
+use crate::mixer::Mixer;
 use crate::stage::Stage;
 use crate::theme;
 use crate::tools::{self, Page};
 use crate::work::{self, Mail, Msg, Pick, Previews, Prober, Task};
 use eframe::egui::*;
 use laxy_core::config::Config;
+use laxy_core::convert::Done;
 use laxy_core::download::{Request, is_link};
 use laxy_core::errors::explain;
 use laxy_core::estimate::{output_bytes, recommend};
@@ -21,7 +23,7 @@ use laxy_core::text::human_size;
 use laxy_core::tools::{Gpu, Scratch, downloads_dir};
 use laxy_core::update::{self, Update};
 use serde_json::{Map, Value};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -74,6 +76,11 @@ impl Job {
         matches!(self.status, Status::Waiting | Status::Running(_))
     }
 
+    /// One picture, without any time in it.
+    fn is_still(&self) -> bool {
+        self.info.as_ref().is_some_and(|info| info.still)
+    }
+
     pub fn is_parked(&self) -> bool {
         self.link.as_ref().is_some_and(|link| link.parked)
     }
@@ -101,8 +108,8 @@ pub struct Batch {
     /// They all become one file.
     joined: bool,
     finished: usize,
-    /// Of the file it is on.
-    pub at: f64,
+    /// How far the files are that it is on.
+    at: HashMap<JobId, f64>,
     speed: Option<f64>,
 }
 
@@ -113,7 +120,7 @@ impl Batch {
     }
 
     pub fn overall(&self) -> f64 {
-        (self.finished as f64 + self.at) / self.files().max(1) as f64
+        (self.finished as f64 + self.at.values().sum::<f64>()) / self.files().max(1) as f64
     }
 
     /// "2/5  ·  41%  ·  3.2x  ·  ~2m 10s left"
@@ -156,6 +163,11 @@ pub enum Answer {
 /// A crop being drawn. The box is in fractions of the picture.
 pub struct CropEdit {
     pub job: JobId,
+    /// None until something was drawn.
+    pub drawn: Option<Rect>,
+    /// Degrees that the picture is turned under it, clockwise.
+    pub turn: f64,
+    /// The box as far as it is on the turned picture.
     pub area: Rect,
     /// The sides that follow the pointer: left, top, right, bottom.
     pub grip: [bool; 4],
@@ -208,11 +220,12 @@ pub struct App {
     pub stage: Stage,
     pub looping: Option<LoopView>,
     pub layer: Option<u32>,
+    pub mixer: Mixer,
     /// Whether everything became one file on the last look.
     joined: bool,
     pub fonts: Vec<String>,
     pub config: Config,
-    /// None in tests: no settings are read or kept, and nothing goes online.
+    /// None in tests: nothing is read or kept, and nothing goes online.
     config_file: Option<PathBuf>,
     pub preset_name: String,
     pub update: Option<Update>,
@@ -244,7 +257,7 @@ impl App {
             }
         }
         let mut app = Self {
-            settings: config.settings.clone(),
+            settings: Settings::default(),
             view: View::Tool,
             jobs: Vec::new(),
             selected: None,
@@ -265,6 +278,7 @@ impl App {
             stage: Stage::default(),
             looping: None,
             layer: None,
+            mixer: Mixer::default(),
             joined: false,
             fonts: Vec::new(),
             desktop: None,
@@ -371,15 +385,25 @@ impl App {
         if paths.is_empty() {
             return;
         }
+        if self.is_mixing() {
+            let mut found = expand(paths);
+            found.retain(|path| Kind::of(path).is_some_and(|kind| matches!(kind, Kind::Audio | Kind::Video)));
+            if found.is_empty() {
+                self.say(ctx, "There is no sound in that.");
+            }
+            self.mix_files(found);
+            return;
+        }
         let found = expand(paths);
         if found.is_empty() {
             self.say(ctx, "Nothing there that this app can open.");
             return;
         }
         let before = self.jobs.len();
+        let mut known: HashSet<_> = self.jobs.iter().map(|job| job.path.clone()).collect();
         for path in found {
             let Some(kind) = Kind::of(&path) else { continue };
-            if self.jobs.iter().any(|j| j.path == path) {
+            if !known.insert(path.clone()) {
                 continue;
             }
             let id = self.new_job(path.clone(), file_name(&path), kind, Status::Reading).id;
@@ -395,15 +419,22 @@ impl App {
         job.info.is_some() && !job.is_parked() && (self.page().accepts)(job)
     }
 
-    /// Whether the open tool will work on this file.
+    /// Whether photos sit out: between videos they are only part of a loop when
+    /// it is all joined.
+    fn skips_photos(&self) -> bool {
+        let gif = self.settings.tool == Tool::Gif && !self.settings.join;
+        gif && self.jobs.iter().any(|job| self.can_use(job) && !job.is_still())
+    }
+
+    /// The files that the open tool will work on.
+    pub fn used(&self) -> impl Iterator<Item = &Job> {
+        let skips = self.skips_photos();
+        self.jobs.iter().filter(move |job| self.can_use(job) && !(skips && job.is_still()))
+    }
+
+    /// Whether this is one of those.
     pub fn uses(&self, job: &Job) -> bool {
-        let still = |job: &Job| job.info.as_ref().is_some_and(|info| info.still);
-        // A photo between videos is only part of a loop when they are joined.
-        let left_out = self.settings.tool == Tool::Gif
-            && still(job)
-            && !self.settings.join
-            && self.jobs.iter().any(|other| self.can_use(other) && !still(other));
-        self.can_use(job) && !left_out
+        self.can_use(job) && !(job.is_still() && self.skips_photos())
     }
 
     pub fn selected_job(&self) -> Option<&Job> {
@@ -412,10 +443,9 @@ impl App {
 
     /// Keep a file selected that the open tool can work on, if there is one.
     pub fn select_usable(&mut self) {
-        if !self.selected_job().is_some_and(|j| self.uses(j))
-            && let Some(id) = self.jobs.iter().find(|j| self.uses(j)).map(|j| j.id)
-        {
-            self.selected = Some(id);
+        if !self.selected_job().is_some_and(|j| self.uses(j)) {
+            let first = self.used().next().map(|j| j.id);
+            self.selected = first.or(self.selected);
         }
     }
 
@@ -448,7 +478,7 @@ impl App {
         let s = &self.settings;
         let split = s.tool == Tool::Compress && s.goal == Goal::Split && !s.cut_only;
         let can = matches!(s.tool, Tool::Compress | Tool::Gif | Tool::Audio);
-        (s.join || self.has_photos()) && can && !split && self.jobs.iter().filter(|j| self.uses(j)).count() > 1
+        (s.join || self.has_photos()) && can && !split && self.used().nth(1).is_some()
     }
 
     /// Whether the GIF tool has nothing but photos, which always go together.
@@ -457,20 +487,28 @@ impl App {
         self.settings.tool == Tool::Gif && used.next().is_some_and(|i| i.still) && used.all(|i| i.still)
     }
 
-    /// What is on the loop: files that are joined share it.
+    /// Whether files become one loop, which has one thing on it. Joined videos
+    /// each keep their own.
+    pub fn is_one_loop(&self) -> bool {
+        self.settings.tool == Tool::Gif && self.joins()
+    }
+
+    /// What is on the selected file, or on all of them.
     pub fn canvas(&self) -> Option<&Canvas> {
-        if self.same_cut || self.joins() {
-            return Some(&self.settings.cut.canvas);
+        let tool = self.settings.tool;
+        if self.same_cut || self.is_one_loop() {
+            return Some(self.settings.cut.on(tool));
         }
-        self.selected_job().filter(|job| self.uses(job)).map(|job| &job.cut.canvas)
+        self.selected_job().filter(|job| self.uses(job)).map(|job| job.cut.on(tool))
     }
 
     pub fn canvas_mut(&mut self) -> Option<&mut Canvas> {
-        if self.same_cut || self.joins() {
-            return Some(&mut self.settings.cut.canvas);
+        let tool = self.settings.tool;
+        if self.same_cut || self.is_one_loop() {
+            return Some(self.settings.cut.on_mut(tool));
         }
         let id = self.selected.filter(|id| self.job(*id).is_some_and(|job| self.uses(job)))?;
-        self.job_mut(id).map(|job| &mut job.cut.canvas)
+        self.job_mut(id).map(|job| job.cut.on_mut(tool))
     }
 
     /// When files become one, what was on the selected one comes along.
@@ -510,10 +548,11 @@ impl App {
         }
     }
 
+    /// About how large the file will be that comes out of this one.
     pub fn estimate(&self, job: &Job) -> Option<u64> {
-        let info = job.info.as_ref().filter(|_| self.uses(job))?;
-        let made = self.made_size().filter(|_| self.selected == Some(job.id) && !self.joins());
-        made.or_else(|| output_bytes(info, &self.settings, self.cut_of(job)).map(|b| b as u64))
+        let shown = self.selected == Some(job.id) && !self.joins();
+        let about = || output_bytes(job.info.as_ref()?, job.crop, &self.settings, self.cut_of(job)).map(|b| b as u64);
+        shown.then(|| self.made_size()).flatten().or_else(about)
     }
 
     /// The bytes of the file above the queue, when that is the whole file and
@@ -522,6 +561,7 @@ impl App {
         match self.settings.tool {
             _ if !self.is_staged() => None,
             Tool::Gif => self.looping.as_ref().and_then(LoopView::size),
+            Tool::Images if self.is_editing() => self.looping.as_ref().and_then(LoopView::size),
             Tool::Images => self.stage.size(),
             _ => None,
         }
@@ -541,7 +581,7 @@ impl App {
             trim: None,
             clip: (0.0, 0.0),
             crop: job.crop,
-            canvas: if self.joins() { &self.settings.cut } else { cut }.canvas.clone(),
+            canvas: cut.on(self.settings.tool).clone(),
             joined: Vec::new(),
             outputs: Vec::new(),
         };
@@ -568,9 +608,11 @@ impl App {
 
     /// What the open tool does with every file: one task, when they are joined.
     fn work(&self) -> Result<Vec<Task>, String> {
-        let used = self.jobs.iter().filter(|j| self.uses(j));
-        let mut tasks = used.map(|job| self.task(job)).collect::<Result<Vec<_>, _>>()?;
+        let mut tasks = self.used().map(|job| self.task(job)).collect::<Result<Vec<_>, _>>()?;
         if self.joins() {
+            if self.is_one_loop() {
+                tasks[0].canvas = self.settings.cut.canvas.clone();
+            }
             let mut rest = tasks.split_off(1);
             for task in &mut rest {
                 let parts = std::mem::take(&mut task.joined);
@@ -670,12 +712,62 @@ impl App {
             joined: ids.len() > tasks.len(),
             ids,
             finished: 0,
-            at: 0.0,
+            at: HashMap::new(),
             speed: None,
         });
-        self.save();
         let thread = work::run_batch(self.mail.clone(), tasks, self.settings.clone(), cancel);
         self.keep(thread);
+    }
+
+    /// Make a file of what is in the audio editor. Never over another one.
+    pub fn export_mix(&mut self, ctx: &Context) {
+        let Some((recipe, file)) = self.mix_to_export().filter(|_| self.batch.is_none()) else { return };
+        let folder = file.parent().unwrap_or(Path::new("."));
+        if let Err(e) = std::fs::create_dir_all(folder) {
+            self.say(ctx, format!("Can't use that folder: {e}"));
+            return;
+        }
+        let file = free_path(&file, |path| path.exists());
+        // One that no file in the queue has, or ever gets.
+        let (id, cancel) = (self.next_id, Arc::new(AtomicBool::new(false)));
+        self.next_id += 1;
+        self.batch = Some(Batch {
+            cancel: cancel.clone(),
+            started: Instant::now(),
+            joined: true,
+            ids: vec![id],
+            finished: 0,
+            at: HashMap::new(),
+            speed: None,
+        });
+        let thread = work::run_export(self.mail.clone(), id, recipe, self.settings.clone(), file, cancel);
+        self.keep(thread);
+    }
+
+    fn exported(&mut self, ctx: &Context, file: PathBuf, result: Result<Done, Failure>) {
+        self.batch = None;
+        ctx.send_viewport_cmd(ViewportCommand::Title("Laxy's Toolbox".into()));
+        self.tell_desktop(Tell::Progress(None));
+        let text = match result {
+            Ok(done) => {
+                self.celebrate(Some(&file));
+                format!("Saved {} ({}).", file_name(&file), human_size(done.size))
+            }
+            Err(Failure::Cancelled) => "Cancelled.".into(),
+            Err(Failure::Failed(log)) => format!("The export failed: {}", explain(&log)),
+        };
+        self.finished(ctx, &text);
+        self.say(ctx, text);
+    }
+
+    /// A sound and the folder, for who wants that.
+    fn celebrate(&self, file: Option<&PathBuf>) {
+        if self.config.prefs.sound {
+            self.tell_desktop(Tell::Sound);
+        }
+        if let Some(file) = file.filter(|_| self.config.prefs.reveal) {
+            work::open(&self.mail, file, true);
+        }
     }
 
     pub fn cancel(&mut self) {
@@ -782,6 +874,8 @@ impl App {
             Msg::Wave(path, track, image) => self.wave_ready(ctx, (path, track), image),
             Msg::Art(layer, art) => self.art_ready(ctx, layer, art),
             Msg::Fonts(fonts) => self.fonts = fonts,
+            Msg::Recordings(found) => self.mixer.add(found),
+            Msg::Exported(file, result) => self.exported(ctx, file, result),
             Msg::Progress(id, at, speed) => {
                 for id in self.one_file(id) {
                     if let Some(job) = self.job_mut(id) {
@@ -789,7 +883,8 @@ impl App {
                     }
                 }
                 if let Some(batch) = self.batch.as_mut().filter(|b| b.ids.contains(&id)) {
-                    (batch.at, batch.speed) = (at, speed);
+                    batch.at.insert(id, at);
+                    batch.speed = speed;
                     let overall = batch.overall();
                     let title = format!("{:.0}% · Laxy's Toolbox", overall * 100.0);
                     ctx.send_viewport_cmd(ViewportCommand::Title(title));
@@ -799,7 +894,7 @@ impl App {
             Msg::Finished(id, result) => {
                 if let Some(batch) = &mut self.batch {
                     batch.finished += 1;
-                    batch.at = 0.0;
+                    batch.at.remove(&id);
                 }
                 let ids = self.one_file(id);
                 let sources = ids.iter().filter_map(|id| self.job(*id)?.info.as_ref()?.size);
@@ -938,13 +1033,8 @@ impl App {
         let text = format!("Done: {files}{failures}.{saved}");
         self.finished(ctx, &text);
         self.say(ctx, text);
-        if self.config.prefs.sound {
-            self.tell_desktop(Tell::Sound);
-        }
         let first = self.jobs.iter().find(|j| batch.ids.contains(&j.id) && matches!(j.status, Status::Done { .. }));
-        if let Some(file) = first.and_then(|job| job.outputs.first()).filter(|_| self.config.prefs.reveal) {
-            work::open(&self.mail, file, true);
-        }
+        self.celebrate(first.and_then(|job| job.outputs.first()));
     }
 
     fn downloaded(&mut self, ctx: &Context, id: JobId, result: Result<Vec<PathBuf>, Failure>) {
@@ -1057,16 +1147,13 @@ impl App {
     }
 
     pub fn open_tool(&mut self, tool: Tool) {
-        self.settings.tool = tool;
+        let other = std::mem::replace(&mut self.settings.tool, tool) != tool;
         self.view = View::Tool;
         self.crop = None;
-        if tool != Tool::Gif {
+        if other {
             self.looping = None;
         }
         self.stage = Stage::default();
-        if tool == Tool::Gif && self.fonts.is_empty() {
-            work::list_fonts(self.mail.clone());
-        }
         // A link that was just copied is most likely what this is for.
         if tool == Tool::Download
             && self.url.is_empty()
@@ -1078,11 +1165,13 @@ impl App {
         self.select_usable();
     }
 
-    /// Whether these go on the GIF that is being edited, and not in the queue:
-    /// photos do, as long as the GIF isn't made of photos itself.
+    /// Whether these go on the GIF or the video that is being edited, and not in
+    /// the queue: photos do, as long as the GIF isn't made of photos itself. In the
+    /// image tool they are more pictures to convert.
     pub fn takes_pictures(&self, files: &[PathBuf]) -> bool {
         let photo = |path: &PathBuf| Kind::of(path) == Some(Kind::Image);
-        self.view == View::Tool && self.is_editing() && !self.has_photos() && files.iter().all(photo)
+        let moving = matches!(self.settings.tool, Tool::Gif | Tool::Compress) && self.view == View::Tool;
+        moving && self.is_editing() && !self.has_photos() && files.iter().all(photo)
     }
 
     pub fn input(&mut self, ui: &Ui) {
@@ -1100,7 +1189,7 @@ impl App {
         if std::mem::take(&mut self.paste) {
             self.paste(ctx);
         }
-        if ui.input(|i| i.viewport().close_requested()) && self.batch.is_some() && !self.quitting {
+        if ui.input(|i| i.viewport().close_requested()) && (self.batch.is_some() || !self.mixer.is_empty()) && !self.quitting {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
             self.ask = Some(Ask::Quit);
         }
@@ -1116,7 +1205,7 @@ impl App {
         let free = ctx.memory(|m| m.focused())
             .is_none_or(|focus| self.jobs.iter().any(|j| row_id(j.id) == focus));
         // With a layer selected they are about that.
-        let elsewhere = asks || self.is_editing() && self.layer.is_some();
+        let elsewhere = asks || self.is_mixing() || self.is_editing() && self.layer.is_some();
         if !free || self.view != View::Tool || elsewhere {
             return;
         }
@@ -1165,9 +1254,8 @@ impl App {
                 if self.config.prefs.right_click {
                     self.set_right_click(false);
                 }
-                self.config.settings = self.settings.clone();
                 self.config.reset();
-                self.settings = self.config.settings.clone();
+                self.settings = Settings { tool: self.settings.tool, ..Default::default() };
                 (self.same_cut, self.tuned) = (false, false);
                 self.dress(ctx);
                 self.save();
@@ -1224,12 +1312,13 @@ impl App {
         let Some(job) = self.job(id) else { return };
         let Some(info) = &job.info else { return };
         let size = vec2(info.width as f32, info.height as f32);
-        let area = job.crop.map_or(Rect::from_min_max(pos2(0.1, 0.1), pos2(0.9, 0.9)), |c| {
+        let drawn = job.crop.map(|c| {
             let min = pos2(c.x as f32 / size.x, c.y as f32 / size.y);
             Rect::from_min_size(min, vec2(c.w as f32, c.h as f32) / size)
         });
+        let turn = job.crop.map_or(0.0, |c| c.turn);
         self.selected = Some(id);
-        self.crop = Some(CropEdit { job: id, area, grip: [false; 4] });
+        self.crop = Some(CropEdit { job: id, drawn, turn, area: Rect::ZERO, grip: [false; 4] });
     }
 
     /// Close the crop editor, and keep what was drawn or not.
@@ -1238,7 +1327,7 @@ impl App {
         if let Some(job) = self.job_mut(edit.job)
             && let Some(info) = &job.info
         {
-            job.crop = Some(crop_box(edit.area, info.width, info.height));
+            job.crop = Some(CropBox { turn: edit.turn, ..crop_box(edit.area, info.width, info.height) });
         }
     }
 
@@ -1262,7 +1351,7 @@ impl App {
             None => now.cut,
         };
         if let Some(canvas) = self.canvas() {
-            now.cut.canvas = canvas.clone();
+            *now.cut.on_mut(now.tool) = canvas.clone();
         }
         let mut preset = now.to_map();
         // Where files go and what is unfolded isn't part of a recipe.
@@ -1280,12 +1369,10 @@ impl App {
         ctx.set_zoom_factor(self.config.prefs.text_size.factor());
     }
 
-    /// Keep the settings for next time.
-    pub fn save(&mut self) {
-        let Some(file) = &self.config_file else { return };
-        self.config.settings = self.settings.clone();
-        if let Err(e) = self.config.save(file) {
-            eprintln!("could not save the settings: {e}");
+    /// Keep the preferences and the presets for next time.
+    pub fn save(&self) {
+        if let Some(Err(e)) = self.config_file.as_ref().map(|file| self.config.save(file)) {
+            eprintln!("could not save the preferences: {e}");
         }
     }
 }
@@ -1309,7 +1396,45 @@ pub fn crop_box(area: Rect, width: u32, height: u32) -> CropBox {
     };
     let (x, w) = side(area.left(), area.right(), width);
     let (y, h) = side(area.top(), area.bottom(), height);
-    CropBox { w, h, x, y }
+    CropBox { w, h, x, y, turn: 0.0 }
+}
+
+/// How far a box reaches on a picture of this size that is turned under it: 1
+/// is up to its edge.
+fn reach(area: Rect, size: Vec2, turn: f64) -> f32 {
+    let back = emath::Rot2::from_angle(-turn.to_radians() as f32);
+    // The box ends up in whole pixels, which can be a little further out.
+    let half = size / 2.0 - vec2(2.0, 2.0);
+    let corners = [area.left_top(), area.right_top(), area.left_bottom(), area.right_bottom()];
+    corners.map(|at| ((back * ((at - pos2(0.5, 0.5)) * size)).abs() / half).max_elem()).into_iter().fold(0.0, f32::max)
+}
+
+/// The same box, made smaller until all of it is on the turned picture.
+pub fn on_picture(area: Rect, size: Vec2, turn: f64) -> Rect {
+    let part = if turn == 0.0 { 1.0 } else { (1.0 / reach(area, size, turn)).min(1.0) };
+    let middle = pos2(0.5, 0.5);
+    Rect::from_min_max(middle + (area.min - middle) * part, middle + (area.max - middle) * part)
+}
+
+/// As far from `old` to `new` as stays on it. Sideways and up are apart, so a
+/// box slides along an edge.
+pub fn dragged(old: Rect, new: Rect, size: Vec2, turn: f64) -> Rect {
+    let fits = |area: Rect| turn == 0.0 || reach(area, size, turn) <= 1.0;
+    let mut area = old;
+    for axis in [vec2(1.0, 0.0), vec2(0.0, 1.0)] {
+        let goal = Rect::from_min_max(area.min + (new.min - area.min) * axis, area.max + (new.max - area.max) * axis);
+        let (mut low, mut high) = (0.0, 1.0);
+        if fits(goal) {
+            low = 1.0;
+        } else {
+            for _ in 0..14 {
+                let half = (low + high) / 2.0;
+                if fits(area.lerp_towards(&goal, half)) { low = half } else { high = half }
+            }
+        }
+        area = area.lerp_towards(&goal, low);
+    }
+    area
 }
 
 /// Whether all of a window in the middle of the screen can be seen. On most
@@ -1321,7 +1446,7 @@ fn fits(window: Vec2, screen: Vec2) -> bool {
 }
 
 impl App {
-    /// The last thing that happens: keep the settings, end everything.
+    /// The last thing that happens: keep the preferences, end everything.
     fn close(&mut self) {
         self.save();
         let batch = self.batch.iter().map(|b| &b.cancel);
@@ -1393,6 +1518,23 @@ mod tests {
         for screen in [vec2(1536.0, 864.0), vec2(1280.0, 720.0), vec2(1366.0, 768.0)] {
             assert!(!fits(window, screen), "{screen}");
         }
+    }
+
+    #[test]
+    fn a_box_stays_on_a_turned_picture() {
+        let (size, unit) = (vec2(400.0, 300.0), Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)));
+        assert_eq!(on_picture(unit, size, 0.0), unit);
+        for turn in [-45.0, -3.0, 0.5, 20.0] {
+            let area = on_picture(unit, size, turn);
+            assert!((reach(area, size, turn) - 1.0).abs() < 0.001 && area.width() == area.height(), "{turn} {area}");
+            // Pulled into the corner it stops at the edge, and never jumps back.
+            let by = vec2(0.4, 0.4);
+            let small = Rect::from_center_size(pos2(0.5, 0.5), vec2(0.2, 0.2));
+            let moved = dragged(small, small.translate(by), size, turn);
+            assert!(reach(moved, size, turn) <= 1.0 && moved.min.x > small.min.x && moved.min.y >= small.min.y, "{turn} {moved}");
+        }
+        // A quarter turn of a degree hardly costs anything.
+        assert!(on_picture(unit, size, 0.25).width() > 0.98);
     }
 
     #[test]

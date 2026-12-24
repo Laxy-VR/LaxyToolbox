@@ -41,7 +41,7 @@ fn main() {
             info: &info,
             trim: serde_json::from_value(case["trim"].clone()).unwrap_or(None).or(s.cut.parts().unwrap().first().copied()),
             clip: s.cut.clips().unwrap()[0],
-            crop: crop.first().map(|_| CropBox { w: crop[0], h: crop[1], x: crop[2], y: crop[3] }),
+            crop: crop.first().map(|_| CropBox { w: crop[0], h: crop[1], x: crop[2], y: crop[3], turn: 0.0 }),
             canvas: &Default::default(),
             joined: Vec::new(),
         };

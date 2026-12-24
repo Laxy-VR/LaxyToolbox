@@ -30,6 +30,8 @@ pub struct Settings {
     pub resolution: Resolution,
     pub fps: Fps,
     pub audio: AudioMode,
+    /// 1 leaves it as it is.
+    pub volume: f64,
     pub audio_track: AudioTrack,
     pub rotate: Rotate,
     pub crop: Crop,
@@ -75,6 +77,14 @@ pub struct Settings {
     pub img_rotate: Rotate,
     pub img_strip: bool,
     pub img_grade: Grade,
+    pub img_custom_w: String,
+    pub img_custom_h: String,
+    pub img_fit: GifFit,
+    /// These go from 0 to 1, and 0 changes nothing.
+    pub img_denoise: f64,
+    pub img_corners: f64,
+    pub img_border: f64,
+    pub img_border_color: Color,
 
     pub aud_format: AudFormat,
     pub aud_quality: AudQuality,
@@ -152,7 +162,9 @@ pub struct Cut {
     /// More parts of the same file, as (start, end) and (start, length).
     pub keep: Vec<(String, String)>,
     pub gif_keep: Vec<(String, String)>,
+    /// What is on a loop or a picture, and on a video.
     pub canvas: Canvas,
+    pub film: Canvas,
 }
 
 impl Default for Cut {
@@ -165,6 +177,7 @@ impl Default for Cut {
             keep: Vec::new(),
             gif_keep: Vec::new(),
             canvas: Canvas::default(),
+            film: Canvas::default(),
         }
     }
 }
@@ -197,6 +210,16 @@ fn clip(start: &str, length: &str) -> Result<(f64, f64), &'static str> {
 }
 
 impl Cut {
+    /// What was put on the file, for this tool. A loop has a clock of its own, so a
+    /// video keeps what is on it apart.
+    pub fn on(&self, tool: Tool) -> &Canvas {
+        if tool == Tool::Compress { &self.film } else { &self.canvas }
+    }
+
+    pub fn on_mut(&mut self, tool: Tool) -> &mut Canvas {
+        if tool == Tool::Compress { &mut self.film } else { &mut self.canvas }
+    }
+
     /// The parts to keep, in the order of the file. None at all means all of it.
     pub fn parts(&self) -> Result<Vec<Trim>, &'static str> {
         let mut parts = Vec::new();
@@ -242,6 +265,7 @@ impl Default for Settings {
             resolution: Resolution::Keep,
             fps: Fps::Keep,
             audio: AudioMode::Aac128,
+            volume: 1.0,
             audio_track: AudioTrack::Auto,
             rotate: Rotate::Off,
             crop: Crop::Off,
@@ -274,6 +298,13 @@ impl Default for Settings {
             img_rotate: Rotate::Off,
             img_strip: false,
             img_grade: Grade::default(),
+            img_custom_w: String::new(),
+            img_custom_h: String::new(),
+            img_fit: GifFit::Fill,
+            img_denoise: 0.0,
+            img_corners: 0.0,
+            img_border: 0.0,
+            img_border_color: [255; 3],
             aud_format: AudFormat::Mp3,
             aud_quality: AudQuality::Balanced,
             aud_speed: Speed::X1,
@@ -355,9 +386,20 @@ impl Settings {
             GifSize::Sticker => return (Some(320), Some(320)),
             _ => return (None, None),
         }
-        let px = |text: &str| text.trim().parse().ok().filter(|v| (8..=8192).contains(v));
-        (px(&self.gif_custom_w), px(&self.gif_custom_h))
+        (pixels(&self.gif_custom_w, 8192), pixels(&self.gif_custom_h, 8192))
     }
+
+    /// The same for a picture. No format takes more than this.
+    pub fn img_custom(&self) -> (Option<u32>, Option<u32>) {
+        match self.img_resize {
+            ImgResize::Custom => (pixels(&self.img_custom_w, 16383), pixels(&self.img_custom_h, 16383)),
+            _ => (None, None),
+        }
+    }
+}
+
+fn pixels(text: &str, most: u32) -> Option<u32> {
+    text.trim().parse().ok().filter(|v| (8..=most).contains(v))
 }
 
 #[cfg(test)]

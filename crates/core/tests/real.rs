@@ -1,17 +1,22 @@
 //! Real conversions with the real tools, checked by reading the results back.
 //! Skipped when ffmpeg isn't on PATH.
 
-use laxy_core::convert::{Done, backdrop, convert};
+use laxy_core::convert::{Done, backdrop, convert, export};
+use laxy_core::effects::{Effect, KINDS, band_gain};
 use laxy_core::layers::{Canvas, Layer, What, Words, draw_text};
 use laxy_core::media::{Info, probe};
+use laxy_core::mix::{Clip, Project, RATE, Recording, Track};
 use laxy_core::options::*;
 use laxy_core::plan::{CropBox, Source, outputs};
 use laxy_core::run::Failure;
 use laxy_core::grade::Grade;
 use laxy_core::settings::{GifStyle, Settings};
 use laxy_core::tools::{self, Scratch};
+use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+use std::sync::mpsc::channel;
 
 static EMPTY: Canvas = Canvas { layers: Vec::new(), caption: String::new(), below: String::new() };
 
@@ -37,7 +42,7 @@ fn run_joined(paths: &[&Path], folder: &Path, s: &Settings, crop: Option<CropBox
     for (path, info) in paths.iter().zip(&infos) {
         let base = |trim, clip| Source {
             path, info, trim, clip, crop,
-            canvas: &s.cut.canvas,
+            canvas: s.cut.on(s.tool),
             joined: Vec::new(),
         };
         let parts = s.cut.parts().unwrap();
@@ -82,7 +87,7 @@ fn compress() {
         assert_eq!((info[0].width, info[0].height, info[0].audio_tracks), (640, 360, 1));
     }
 
-    let crop = CropBox { w: 320, h: 200, x: 10, y: 20 };
+    let crop = CropBox { w: 320, h: 200, x: 10, y: 20, turn: 3.0 };
     let mut s = Settings { rotate: Rotate::Right, speed: Speed::X2, ..base.clone() };
     (s.cut.trim_start, s.cut.trim_end) = ("1".into(), "3".into());
     let (_, info) = run(&clip, &out, &s, Some(crop));
@@ -287,6 +292,111 @@ fn layers_land_where_they_were_put() {
     assert!(matches!(&failed, Err(Failure::Failed(log)) if log.join("").contains("red, [50%].png")), "{failed:?}");
 }
 
+/// How loud the sound of a file is, in dB.
+fn loudness(file: &Path) -> f64 {
+    let mut cmd = tools::command(tools::path("ffmpeg"));
+    let out = cmd.arg("-i").arg(file).args(["-af", "volumedetect", "-vn", "-f", "null", "-"]).output().unwrap();
+    let log = String::from_utf8_lossy(&out.stderr).into_owned();
+    let at = log.split("mean_volume: ").nth(1).unwrap_or_else(|| panic!("no sound in {file:?}: {log}"));
+    at.split(' ').next().unwrap().parse().unwrap()
+}
+
+#[test]
+fn a_video_is_drawn_on_and_gets_louder() {
+    if missing() {
+        return;
+    }
+    let dir = Scratch::new(&std::env::temp_dir()).unwrap();
+    // With two tracks.
+    let film = "-f lavfi -i color=blue:s=640x360:r=30:d=4 -f lavfi -i sine=440:d=4 -f lavfi -i sine=880:d=4 \
+                -map 0 -map 1 -map 2 -pix_fmt yuv420p";
+    let blue = make(&dir.0, "blue.mp4", film);
+    let red = make(&dir.0, "red.png", "-f lavfi -i color=red:s=100x50 -frames:v 1");
+    // A video with a sound of its own, which must stay out of it.
+    let lime = make(&dir.0, "lime.mp4", "-f lavfi -i color=lime:s=80x80:r=10:d=1 -f lavfi -i anoisesrc=d=1:a=1 -shortest");
+    let stripes = make(&dir.0, "stripes.png", r"-f lavfi -i color=black:s=320x180,format=yuv444p,geq=lum=255*lt(mod(X\,16)\,8):cb=128:cr=128 -frames:v 1");
+    let out = dir.0.join("out");
+    std::fs::create_dir(&out).unwrap();
+    let words = Words { text: "████".into(), color: [255, 255, 0], edge: Edge::Off, ..Default::default() };
+    let cover = |how, color| What::Cover { how, width: 0.2, height: 0.2, strength: 1.0, color };
+    let layer = |id, what, x, y| Layer::new(id, what, x, y);
+    let mut s = Settings { preset: Preset::Ultrafast, crf: 16, ..Default::default() };
+    s.cut.film.layers = vec![
+        layer(1, What::Picture { path: red, width: 0.2 }, 0.2, 0.2),
+        // Seconds of the video as it was, whatever is cut off.
+        Layer { from: 2.0, ..layer(2, What::Picture { path: lime, width: 0.1 }, 0.8, 0.2) },
+        Layer { from: 1.5, to: Some(2.5), ..layer(3, cover(Cover::Solid, [255; 3]), 0.5, 0.2) },
+        layer(4, What::Text(words), 0.5, 0.85),
+        layer(5, What::Picture { path: stripes, width: 0.4 }, 0.5, 0.5),
+        layer(6, cover(Cover::Blur, [0; 3]), 0.5, 0.5),
+    ];
+    s.cut.trim_start = "1".into();
+    let (red_px, blue_px, lime_px, yellow) = ([255, 0, 0, 255], [0, 0, 255, 255], [0, 255, 0, 255], [255, 255, 0, 255]);
+    let check = |file: &Path, speed: f64, what: &str| {
+        let info = probe(file).unwrap();
+        let at = |t: f64, x: f64, y: f64| {
+            // From a moment of the source to one of the file.
+            pixel(file, (t - 1.0) / speed, (x * f64::from(info.width)) as u32, (y * f64::from(info.height)) as u32)
+        };
+        let is = |t, x, y, color| {
+            let found = at(t, x, y);
+            assert!(near(found, color), "{what}: {t} {x} {y} is {found:?} instead of {color:?}");
+        };
+        is(1.2, 0.2, 0.2, red_px);
+        is(1.2, 0.95, 0.5, blue_px);
+        is(1.2, 0.5, 0.85, yellow);
+        for (t, sticker, box_px) in [(1.2, blue_px, blue_px), (2.2, lime_px, [255; 4]), (2.8, lime_px, blue_px), (3.6, lime_px, blue_px)] {
+            is(t, 0.8, 0.2, sticker);
+            is(t, 0.5, 0.2, box_px);
+        }
+        // White and black became gray under the blur.
+        let gray = at(1.2, 0.5, 0.5);
+        assert!((60..200).contains(&gray[0]) && gray[0].abs_diff(gray[1]) < 30, "{what}: {gray:?}");
+        (info.width, info.height, info.duration, info.audio_tracks)
+    };
+    let video = out.join("blue_h265.mp4");
+    run(&blue, &out, &s, None);
+    assert_eq!(check(&video, 1.0, "plain").3, 1);
+    let usual = loudness(&video);
+
+    // Every way that the sound can go has to live with the extra inputs.
+    let faster = Settings { speed: Speed::X2, audio_track: AudioTrack::Mix, crop: Crop::Square, ..s.clone() };
+    run(&blue, &out, &faster, None);
+    let (w, h, seconds, _) = check(&video, 2.0, "faster and square");
+    assert!((w, h) == (360, 360) && (seconds - 1.5).abs() < 0.1, "{w} {h} {seconds}");
+    run(&blue, &out, &Settings { audio: AudioMode::Remove, codec: Codec::H265, ..s.clone() }, None);
+    assert_eq!(check(&video, 1.0, "silent").3, 0);
+    let small = Settings { goal: Goal::Target, size: "0.1".into(), shrink_to_fit: false, volume: 2.0, ..s.clone() };
+    run(&blue, &out, &small, None);
+    check(&video, 1.0, "two passes");
+    let louder = loudness(&video) - usual;
+    assert!((louder - 6.0).abs() < 0.7, "twice as loud is 6 dB, not {louder}");
+
+    // Two parts of it, one after another: everything stays with its own moment.
+    let mut parts = s.clone();
+    (parts.cut.trim_start, parts.cut.trim_end) = ("1".into(), "1.4".into());
+    parts.cut.keep = vec![("2.1".into(), "4".into())];
+    run(&blue, &out, &parts, None);
+    let at = |t, x, y| pixel(&video, t, x, y);
+    assert!(near(at(0.2, 512, 72), blue_px) && near(at(0.6, 512, 72), lime_px) && near(at(0.6, 128, 72), red_px));
+    assert!(near(at(0.6, 320, 72), [255; 4]) && near(at(1.2, 320, 72), blue_px));
+    let joined = loudness(&video) - usual;
+    assert!(joined.abs() < 0.7, "mono stays as loud as it was, not {joined} dB");
+    run(&blue, &out, &Settings { volume: 0.5, ..parts }, None);
+    let quieter = usual - loudness(&video);
+    assert!((quieter - 6.0).abs() < 0.7, "{quieter}");
+
+    // What the window shows is the same picture.
+    let info = probe(&blue).unwrap();
+    let src = Source {
+        path: &blue, info: &info, trim: Some((2.2, None)), clip: (0.0, 0.0), crop: None, canvas: &s.cut.film, joined: vec![],
+    };
+    let (movie, about) = backdrop(&src, &s, &AtomicBool::new(false)).unwrap();
+    assert_eq!((movie.frames(), movie.width, about.size, about.seconds.round()), (1, 640, (640, 360), 4.0));
+    let at = |x: usize, y: usize| *movie.frame(0)[(y * 640 + x) * 4..].first_chunk::<4>().unwrap();
+    assert!(near(at(128, 72), red_px) && near(at(512, 72), lime_px) && near(at(320, 72), [255; 4]));
+}
+
 #[test]
 fn a_loop_can_be_made_of_photos_and_styled() {
     if missing() {
@@ -432,7 +542,10 @@ fn images() {
         return;
     }
     let dir = Scratch::new(&std::env::temp_dir()).unwrap();
-    let photo = make(&dir.0, "photo.png", "-f lavfi -i testsrc2=s=1600x900 -frames:v 1");
+    let made = make(&dir.0, "photo.png", "-f lavfi -i testsrc2=s=1600x900 -frames:v 1");
+    // ffmpeg would read this as the place for a number of five digits.
+    let photo = dir.0.join("100%5d off.png");
+    std::fs::rename(made, &photo).unwrap();
     let out = dir.0.join("out");
     std::fs::create_dir(&out).unwrap();
     for img_format in ImgFormat::ALL {
@@ -444,6 +557,118 @@ fn images() {
     let s = Settings { tool: Tool::Images, img_max, ..Default::default() };
     let (done, _) = run(&photo, &out, &s, None);
     assert!(done.size <= img_max.kilobytes().unwrap() * 1024 && !done.over_limit, "{done:?}");
+}
+
+/// Everything that can be done to a picture, in every format.
+#[test]
+fn a_picture_is_edited() {
+    if missing() {
+        return;
+    }
+    let dir = Scratch::new(&std::env::temp_dir()).unwrap();
+    let blue = make(&dir.0, "blue.png", "-f lavfi -i color=blue:s=401x301 -frames:v 1");
+    let red = make(&dir.0, "red.png", "-f lavfi -i color=red:s=100x50 -frames:v 1");
+    let out = dir.0.join("out");
+    std::fs::create_dir(&out).unwrap();
+    let mut s = Settings { tool: Tool::Images, img_corners: 0.5, img_border: 0.5, ..Default::default() };
+    s.img_border_color = [0, 255, 0];
+    let words = Words { text: "████".into(), color: [255, 255, 0], edge: Edge::Off, ..Default::default() };
+    // A time that was set for a GIF says nothing here.
+    let late = Layer { from: 2.0, ..Layer::new(1, What::Picture { path: red, width: 0.25 }, 0.3, 0.3) };
+    s.cut.canvas.layers = vec![late, Layer::new(2, What::Text(words), 0.5, 0.75)];
+    s.cut.canvas.caption = "Hi".into();
+    for img_format in ImgFormat::ALL {
+        let (_, info) = run(&blue, &out, &Settings { img_format: *img_format, ..s.clone() }, None);
+        let ending = match img_format { ImgFormat::Webp => "webp", ImgFormat::Avif => "avif", ImgFormat::Jpeg => "jpg", ImgFormat::Png => "png" };
+        let file = out.join(format!("blue.{ending}"));
+        let (w, h) = (info[0].width, info[0].height);
+        let even = if *img_format == ImgFormat::Avif { (400, 300) } else { (401, 301) };
+        assert_eq!(w, even.0, "{img_format:?}");
+        let bar = h - even.1;
+        assert!((30..90).contains(&bar), "{img_format:?} {bar}");
+        let at = |x: u32, y: u32| pixel(&file, 0.0, x, bar + y);
+        assert!(near(at(120, 90), [255, 0, 0, 255]), "{img_format:?} {:?}", at(120, 90));
+        assert!(near(at(200, 225), [255, 255, 0, 255]), "{img_format:?} {:?}", at(200, 225));
+        assert!(near(at(200, 150), [0, 0, 255, 255]) && near(at(200, 3), [0, 255, 0, 255]), "{img_format:?}");
+        // Behind the bar of a caption nothing is clear, below it is.
+        let corner = at(1, even.1 - 2);
+        let flat = matches!(img_format, ImgFormat::Jpeg | ImgFormat::Avif);
+        assert!(if flat { near(corner, [255; 4]) } else { corner[3] < 40 }, "{img_format:?} {corner:?}");
+        // The window shows the same thing while it is worked on.
+        let info = probe(&blue).unwrap();
+        let src = Source { path: &blue, info: &info, trim: None, clip: (0.0, 0.0), crop: None, canvas: &s.cut.canvas, joined: vec![] };
+        let (movie, about) = backdrop(&src, &Settings { img_format: *img_format, ..s.clone() }, &AtomicBool::new(false)).unwrap();
+        assert_eq!((movie.frames(), about.whole()), (1, (w, h)), "{img_format:?}");
+    }
+
+    let plain = Settings { tool: Tool::Images, img_format: ImgFormat::Png, ..Default::default() };
+    let sized = |w: &str, h: &str, img_fit| Settings {
+        img_resize: ImgResize::Custom, img_custom_w: w.into(), img_custom_h: h.into(), img_fit, ..plain.clone()
+    };
+    let size = |s: &Settings, crop| {
+        let (_, info) = run(&blue, &out, s, crop);
+        (info[0].width, info[0].height)
+    };
+    assert_eq!(size(&sized("200", "", GifFit::Fill), None), (200, 150));
+    assert_eq!(size(&Settings { img_resize: ImgResize::X2, img_rotate: Rotate::Left, ..plain.clone() }, None), (602, 802));
+    let mut small = sized("128", "128", GifFit::Bars);
+    small.img_max = ImgMax::Kb256;
+    assert_eq!(size(&small, None), (128, 128));
+    assert_eq!(pixel(&out.join("blue.png"), 0.0, 64, 3)[3], 0, "empty edges are clear");
+    assert!(near(pixel(&out.join("blue.png"), 0.0, 64, 64), [0, 0, 255, 255]));
+    // Turned a little, with a box that stays inside the picture.
+    let crop = CropBox { w: 300, h: 200, x: 50, y: 50, turn: 10.0 };
+    assert_eq!(size(&plain, Some(crop)), (300, 200));
+    for (x, y) in [(0, 0), (299, 0), (0, 199), (299, 199)] {
+        assert!(near(pixel(&out.join("blue.png"), 0.0, x, y), [0, 0, 255, 255]), "{x} {y}");
+    }
+
+    // Less noise, and what was clear stays clear.
+    let noisy = make(&dir.0, "noisy.png", "-f lavfi -i color=gray:s=200x200,noise=alls=20,format=rgba,geq=r=r(X\\,Y):g=g(X\\,Y):b=b(X\\,Y):a=255*gt(X\\,31) -frames:v 1");
+    let rough = |s: &Settings| {
+        run(&noisy, &out, s, None);
+        let line: Vec<_> = (100..130).map(|x| f64::from(pixel(&out.join("noisy.png"), 0.0, x, 100)[1])).collect();
+        line.windows(2).map(|two| (two[0] - two[1]).abs()).sum::<f64>()
+    };
+    let (before, after) = (rough(&plain), rough(&Settings { img_denoise: 0.6, ..plain.clone() }));
+    assert!(after < before / 3.0, "{before} {after}");
+    assert_eq!(pixel(&out.join("noisy.png"), 0.0, 5, 100)[3], 0);
+}
+
+/// The place where a photo was taken is what people strip it for.
+#[test]
+fn a_stripped_picture_says_nothing_about_itself() {
+    if missing() {
+        return;
+    }
+    let dir = Scratch::new(&std::env::temp_dir()).unwrap();
+    let photo = make(&dir.0, "photo.png", "-f lavfi -i color=red:s=64x64 -frames:v 1");
+    // One tag, the maker of the camera, right after the header of the PNG.
+    let exif = [b"II*\0\x08\0\0\0\x01\0\x0f\x01\x02\0\x08\0\0\0\x1a\0\0\0\0\0\0\0".as_slice(), b"TestCam\0"].concat();
+    let mut chunk = [b"eXIf".as_slice(), &exif].concat();
+    let crc = !chunk.iter().fold(!0u32, |crc, byte| {
+        (0..8).fold(crc ^ u32::from(*byte), |crc, _| (crc >> 1) ^ (0xEDB8_8320 & (crc & 1).wrapping_neg()))
+    });
+    chunk.splice(0..0, (exif.len() as u32).to_be_bytes());
+    chunk.extend(crc.to_be_bytes());
+    let mut bytes = std::fs::read(&photo).unwrap();
+    bytes.splice(33..33, chunk);
+    std::fs::write(&photo, bytes).unwrap();
+    let out = dir.0.join("out");
+    std::fs::create_dir(&out).unwrap();
+    for img_format in ImgFormat::ALL {
+        for img_strip in [false, true] {
+            let s = Settings { tool: Tool::Images, img_format: *img_format, img_strip, ..Default::default() };
+            run(&photo, &out, &s, None);
+            let file = std::fs::read_dir(&out).unwrap().next().unwrap().unwrap().path();
+            let says = std::fs::read(&file).unwrap().windows(7).any(|part| part == b"TestCam");
+            assert!(!(img_strip && says), "{img_format:?}");
+            if *img_format == ImgFormat::Png {
+                assert_eq!(says, !img_strip, "it is there to begin with");
+            }
+            std::fs::remove_file(file).unwrap();
+        }
+    }
 }
 
 #[test]
@@ -467,4 +692,178 @@ fn a_failure_or_cancel_keeps_the_older_file() {
     assert!(matches!(failed, Err(Failure::Failed(_))));
     assert_eq!(std::fs::read_to_string(&older).unwrap(), "older");
     assert_eq!(std::fs::read_dir(&dir.0).unwrap().count(), 2);
+}
+
+// ---- The audio editor ----
+
+/// Both ears of a project, from -1 to 1.
+fn heard(project: &Project) -> [Vec<f64>; 2] {
+    let recipe = project.recipe().unwrap();
+    let (send, bytes) = channel();
+    let taken = recipe.render(&AtomicBool::new(false), move |mut out| {
+        let mut bytes = Vec::new();
+        out.read_to_end(&mut bytes).unwrap();
+        send.send(bytes).unwrap();
+    });
+    taken.unwrap_or_else(|e| panic!("{e:?}\n{recipe:?}"));
+    let bytes = bytes.recv().unwrap();
+    assert_eq!(bytes.len() as f64 / 4.0, (recipe.seconds * f64::from(RATE)).round(), "as long as it says");
+    let ear = |n: usize| {
+        let samples = bytes.as_chunks::<4>().0.iter().map(|b| i16::from_le_bytes([b[n * 2], b[n * 2 + 1]]));
+        samples.map(|s| f64::from(s) / 32768.0).collect()
+    };
+    [ear(0), ear(1)]
+}
+
+/// How loud it is on average between two moments.
+fn rms(ear: &[f64], from: f64, to: f64) -> f64 {
+    let part = &ear[(from * f64::from(RATE)) as usize..(to * f64::from(RATE)) as usize];
+    (part.iter().map(|s| s * s).sum::<f64>() / part.len() as f64).sqrt()
+}
+
+/// When something is first heard, in seconds.
+fn begins(ear: &[f64]) -> f64 {
+    let loud = ear.iter().fold(0.0, |most: f64, s| most.max(s.abs())) * 0.1;
+    ear.iter().position(|s| s.abs() > loud).unwrap() as f64 / f64::from(RATE)
+}
+
+/// How often a second it goes up through the middle.
+fn tone(ear: &[f64], from: f64, to: f64) -> f64 {
+    let part = &ear[(from * f64::from(RATE)) as usize..(to * f64::from(RATE)) as usize];
+    part.windows(2).filter(|pair| pair[0] < 0.0 && pair[1] >= 0.0).count() as f64 / (to - from)
+}
+
+fn solo(clips: Vec<Clip>) -> Project {
+    Project { tracks: vec![Track { clips, ..Track::new(1, "one") }], ..Default::default() }
+}
+
+#[test]
+fn clips_are_heard_where_they_lie() {
+    if missing() {
+        return;
+    }
+    let dir = Scratch::new(&std::env::temp_dir()).unwrap();
+    // A sine of ffmpeg is 1/8 of what fits.
+    let level = 0.125 / 2f64.sqrt();
+    let wav = make(&dir.0, "it's [mono].wav", "-f lavfi -i sine=440:d=4");
+    let mono = Recording::all(&wav).unwrap().remove(0);
+    let video = make(&dir.0, "video.mp4", &format!("{PICTURE} -f lavfi -i sine=1000:d=4 -af pan=stereo|c0=c0|c1=c0 -pix_fmt yuv420p"));
+    let stereo = Recording::all(&video).unwrap().remove(0);
+    let clip = |id, start, from, to| Clip { from, to, ..Clip::new(id, mono.clone(), start) };
+
+    let one = solo(vec![clip(1, 1.5, 1.2, 2.2)]);
+    let [left, right] = heard(&one);
+    assert!((begins(&left) - 1.5).abs() < 0.001, "{}", begins(&left));
+    assert_eq!(left, right);
+    assert!((rms(&left, 1.6, 2.4) - level).abs() < 0.001, "mono keeps its level: {}", rms(&left, 1.6, 2.4));
+
+    // Cut in two it is the same, down to the sample.
+    let mut cut = one.clone();
+    assert!(cut.split(1, 1.987, 2));
+    let most = heard(&cut)[0].iter().zip(&left).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max);
+    assert!(most < 0.001, "{most}");
+
+    // Louder on its own track, softer on the left, and with silence between.
+    let mut two = solo(vec![clip(1, 0.5, 0.0, 1.0), clip(2, 2.0, 3.0, 4.0)]);
+    (two.tracks[0].volume, two.tracks[0].balance) = (6.0, 50.0);
+    let [left, right] = heard(&two);
+    assert!((rms(&right, 0.6, 1.4) / level - 1.995).abs() < 0.02 && (rms(&left, 2.1, 2.9) / level - 0.998).abs() < 0.02);
+    assert_eq!((rms(&right, 0.0, 0.49), rms(&right, 1.51, 1.99)), (0.0, 0.0));
+
+    // Twice as fast, with and without the pitch.
+    for (record, hz) in [(false, 440.0), (true, 880.0)] {
+        let fast = solo(vec![Clip { speed: 2.0, record, ..clip(1, 1.0, 0.0, 4.0) }]);
+        let [left, _] = heard(&fast);
+        assert_eq!(left.len(), 3 * RATE as usize);
+        assert!((tone(&left, 1.5, 2.5) - hz).abs() < 6.0, "{}", tone(&left, 1.5, 2.5));
+    }
+
+    // Two that overlap fade into each other: 440 Hz, both, 1000 Hz.
+    let mut over = solo(vec![clip(1, 0.0, 0.0, 2.0), Clip { to: 2.0, ..Clip::new(2, stereo.clone(), 1.0) }]);
+    let [left, _] = heard(&over);
+    assert!((tone(&left, 0.1, 0.9) - 440.0).abs() < 4.0 && (tone(&left, 2.1, 2.9) - 1000.0).abs() < 4.0);
+    assert!((rms(&left, 1.4, 1.6) / rms(&left, 0.2, 0.8) - 1.0).abs() < 0.1, "as loud halfway");
+
+    // A track of its own, that is the only one or none at all.
+    over.tracks.push(Track { clips: vec![clip(3, 0.0, 0.0, 1.0)], solo: true, ..Track::new(2, "two") });
+    assert_eq!(rms(&heard(&over)[0], 1.01, 2.99), 0.0);
+    over.tracks[1].mute = true;
+    assert_eq!(rms(&heard(&over)[0], 0.0, 3.0), 0.0);
+
+    // What the window draws is as loud as what is heard.
+    stereo.listen().unwrap();
+    assert!((stereo.peak(1.0, 2.0) / 0.125 - 1.0).abs() < 0.1, "{}", stereo.peak(1.0, 2.0));
+
+    // And the file.
+    for (aud_format, name) in [(AudFormat::Mp3, "it's [mono]_mix.mp3"), (AudFormat::M4a, "it's [mono]_mix.m4a"),
+        (AudFormat::Opus, "it's [mono]_mix.ogg"), (AudFormat::Flac, "it's [mono]_mix.flac"), (AudFormat::Wav, "it's [mono]_mix.wav")]
+    {
+        let s = Settings { aud_format, ..Default::default() };
+        let file = two.output(&s, None).unwrap();
+        assert_eq!(file, dir.0.join(name));
+        let done = export(&two.recipe().unwrap(), &s, &file, &AtomicBool::new(false), |_, _| {}).unwrap();
+        assert!(done.size > 1000 && (probe(&file).unwrap().duration - 3.0).abs() < 0.08, "{name}");
+    }
+}
+
+#[test]
+fn every_effect_works_from_end_to_end() {
+    if missing() {
+        return;
+    }
+    let dir = Scratch::new(&std::env::temp_dir()).unwrap();
+    // A tone with some noise, for one second.
+    let source = "-f lavfi -i aevalsrc=0.4*sin(2*PI*440*t)+0.1*(random(0)-0.5)|0.3*sin(2*PI*440*t):d=1";
+    let burst = Recording::all(&make(&dir.0, "burst.wav", source)).unwrap().remove(0);
+    let with = |effect: Effect| {
+        let mut project = solo(vec![Clip::new(1, burst.clone(), 1.0)]);
+        project.tracks[0].effects = vec![effect];
+        // Something after it, to hear if it is still in time.
+        project.tracks.push(Track { clips: vec![Clip::new(2, burst.clone(), 2.5)], mute: true, ..Track::new(2, "") });
+        project
+    };
+    let (with, kinds) = (&with, Arc::new(std::sync::atomic::AtomicUsize::new(0)));
+    std::thread::scope(|scope| {
+        for _ in 0..8 {
+            let kinds = kinds.clone();
+            scope.spawn(move || {
+                while let Some(kind) = KINDS.get(kinds.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+                    let lowest: Vec<_> = kind.dials.iter().map(|dial| dial.low).enumerate().collect();
+                    let highest: Vec<_> = kind.dials.iter().map(|dial| dial.high).enumerate().collect();
+                    for extreme in [lowest, highest] {
+                        heard(&with(Effect::new(9, kind.name, &extreme)));
+                    }
+                    let [left, right] = heard(&with(Effect::new(9, kind.name, &[])));
+                    let (start, loud) = (begins(&left), rms(&left, 1.3, 1.8));
+                    assert!((start - 1.0).abs() < 0.012, "{} begins at {start}", kind.name);
+                    assert!((0.05..0.6).contains(&loud), "{} is {loud} loud", kind.name);
+                    assert!(rms(&right, 1.3, 1.8) > 0.03, "{} is on both sides", kind.name);
+                }
+            });
+        }
+    });
+
+    // An echo goes on after the clip, also when that is the last thing there is.
+    let mut echo = solo(vec![Clip::new(1, burst.clone(), 0.0)]);
+    echo.tracks[0].effects = vec![Effect::new(9, "Reverb", &[(3, 50.0)])];
+    assert!(echo.seconds() > 2.0 && rms(&heard(&echo)[0], 1.1, 1.3) > 0.01);
+}
+
+/// The curve in the window is what ffmpeg does.
+#[test]
+fn the_curve_of_the_equalizer_is_true() {
+    if missing() {
+        return;
+    }
+    let dir = Scratch::new(&std::env::temp_dir()).unwrap();
+    let effect = Effect::new(9, "Parametric EQ", &[(1, -9.0), (4, -3.0), (10, 6.0), (13, 4.0)]);
+    for hz in [60, 300, 1000, 3500, 12_000] {
+        let file = make(&dir.0, &format!("{hz}.wav"), &format!("-f lavfi -i sine={hz}:d=2"));
+        let mut project = solo(vec![Clip::new(1, Recording::all(&file).unwrap().remove(0), 0.0)]);
+        let plain = rms(&heard(&project)[0], 0.5, 1.5);
+        project.tracks[0].effects = vec![effect.clone()];
+        let made = 20.0 * (rms(&heard(&project)[0], 0.5, 1.5) / plain).log10();
+        let drawn: f64 = (0..5).map(|band| band_gain(band, &effect.values, f64::from(hz))).sum();
+        assert!((made - drawn).abs() < 0.2, "{hz} Hz: {made} heard, {drawn} drawn");
+    }
 }

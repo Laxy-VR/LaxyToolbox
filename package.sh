@@ -15,6 +15,9 @@ TARGET="${CARGO_TARGET_DIR:-target}"
 ./tools.sh "$SYSTEM"
 mkdir -p dist
 
+# Makes the program a fifth smaller, and takes minutes. So only here.
+export CARGO_PROFILE_RELEASE_LTO=fat CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1
+
 if [ "$SYSTEM" = windows ]; then
     [ "${OS:-}" = Windows_NT ] && build="build" || build="xwin build"
     cargo $build --release --locked --features bundle -p laxy-toolbox --target x86_64-pc-windows-msvc

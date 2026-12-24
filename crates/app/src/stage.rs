@@ -63,6 +63,8 @@ pub struct Stage {
     problem: Option<String>,
     /// Where the line is, from the middle: -0.5 to 0.5.
     pub split: f32,
+    /// A picture with something on it, but now next to the original.
+    pub comparing: bool,
     /// In real pixels, with this part of the picture in the middle.
     zoom: Option<Vec2>,
     wave: Option<Wave>,
@@ -77,6 +79,11 @@ impl Stage {
 
     pub fn is_current(&self) -> bool {
         self.redo.is_over() && self.problem.is_none() && self.pair.is_some()
+    }
+
+    /// Whether the bar under it is being dragged.
+    pub fn is_held(&self) -> bool {
+        self.grip.is_some()
     }
 
     /// The bytes of the result, once it is up to date.
@@ -101,9 +108,13 @@ fn plain(s: &Settings, hdr: bool) -> Settings {
         img_format: ImgFormat::Png,
         img_quality: usual.img_quality,
         img_max: ImgMax::Off,
-        img_resize: ImgResize::Keep,
+        // The same shape, so they lie on top of each other.
+        img_resize: if matches!(s.img_custom(), (Some(_), Some(_))) { s.img_resize } else { ImgResize::Keep },
         img_strip: false,
         img_grade: Grade::default(),
+        img_denoise: 0.0,
+        img_corners: 0.0,
+        img_border: 0.0,
         ..s.clone()
     }
 }
@@ -121,11 +132,14 @@ impl App {
         self.config.prefs.preview
             && self.batch.is_none()
             && self.settings.tool != Tool::Download
-            && self.jobs.iter().any(|job| self.uses(job))
+            && self.used().next().is_some()
     }
 
     pub fn show_stage(&mut self, ui: &mut Ui) {
-        if self.settings.tool == Tool::Gif {
+        if self.layer.is_some() {
+            self.stage.comparing = false;
+        }
+        if self.is_editing() && self.settings.tool != Tool::Compress {
             self.loop_editor(ui);
             return;
         }
@@ -142,12 +156,22 @@ impl App {
             let (start, end) = trim_range(self.cut_of(job), duration);
             self.stage.job = Some(id);
             (self.stage.at, self.stage.zoom, self.stage.grip) = ((start + end) / 2.0, None, None);
+            self.stage.comparing = false;
         }
         self.stage.at = self.stage.at.clamp(0.0, duration.max(0.0));
         match self.settings.tool {
             Tool::Audio => self.sound_stage(ui, id, duration),
             tool => self.picture_stage(ui, id, if tool == Tool::Images { 0.0 } else { duration }),
         }
+    }
+
+    /// The selected video from the moment that shows.
+    pub fn moment_task(&self) -> Result<Task, String> {
+        let job = self.selected_job().filter(|job| self.uses(job));
+        let mut task = self.task(job.ok_or("Select a file that this tool can use.")?)?;
+        task.trim = Some((self.stage.at, None));
+        task.joined.clear();
+        Ok(task)
     }
 
     /// Make both pictures again when something changed.
@@ -177,7 +201,7 @@ impl App {
             let to = (from + long).min(task.info.duration);
             let all = if self.joins() { self.loop_task().map_or(1.0, |all| seconds_of(&all)) } else { seconds_of(&task) };
             if s.goal != Goal::Quality && let Some(mb) = s.size_mb() {
-                let shape = output_shape(&task.info, &s);
+                let shape = output_shape(&task.info, task.crop, &s);
                 let parts = if s.goal == Goal::Target { 1 } else {
                     s.parts.count().unwrap_or_else(|| suggest_parts(all / s.speed.factor(), mb, shape))
                 };
@@ -194,7 +218,7 @@ impl App {
             self.stage.problem = None;
         }
         let Some(cancel) = self.stage.redo.due(ctx, (task.clone(), s.clone()), hold) else { return };
-        let next = (task.clone(), plain.clone());
+        let next = (task.bare(), plain.clone());
         let renew = self.stage.pair.as_ref().is_none_or(|pair| pair.of != next);
         self.stage.next = Some(next);
         let (mail, run) = (self.mail.clone(), self.stage.redo.run);
@@ -204,7 +228,7 @@ impl App {
 
     pub fn compared(&mut self, ctx: &Context, run: u64, result: Result<Compared, Failure>) {
         let stage = &mut self.stage;
-        if stage.redo.run != run {
+        if !stage.redo.is_on(run) {
             return;
         }
         let made = match result {
@@ -230,9 +254,13 @@ impl App {
         stage.pair = Some(Pair { of, before, width, after: load(image), shape, bytes, clear });
     }
 
-    /// Videos and pictures: the original on the left, the result on the right.
+    /// Videos and pictures: the original on the left, the result on the right. Or a
+    /// video with something on it, to move that around.
     fn picture_stage(&mut self, ui: &mut Ui, id: JobId, duration: f64) {
-        self.refresh_pair(ui.ctx(), id);
+        let editing = self.is_editing();
+        if !editing {
+            self.refresh_pair(ui.ctx(), id);
+        }
         let p = Palette::of(ui.ctx());
         let space = ui.available_rect_before_wrap();
         let film = duration > 0.0;
@@ -248,9 +276,14 @@ impl App {
 
         // Older settings may show until the new ones are in, another file or
         // another moment may not.
-        let wanted = self.stage.redo.recipe.as_ref().map(|(task, _)| task);
-        let fits = self.stage.pair.as_ref().is_some_and(|pair| Some(&pair.of.0) == wanted);
-        if fits && self.stage.grip.is_none() {
+        let spot = |task: &Task| (task.id, task.trim, task.crop);
+        let wanted = self.stage.redo.recipe.as_ref().map(|(task, _)| spot(task));
+        let fits = !editing && self.stage.pair.as_ref().is_some_and(|pair| Some(spot(&pair.of.0)) == wanted);
+        let mut span = None;
+        if editing {
+            let raw = self.previews.frame(Slot::Stage, &path, tiles, self.stage.at);
+            span = self.edit_layers(ui, area, raw);
+        } else if fits && self.stage.grip.is_none() {
             self.stage.show_pair(ui, area, if film { 0 } else { source });
         } else if let Some(texture) = self.previews.frame(Slot::Stage, &path, tiles, self.stage.at) {
             // shortcut: not cropped or turned yet, that shows when the result is in.
@@ -262,10 +295,20 @@ impl App {
             let bar = Rect::from_min_size(pos2(space.left() + 8.0, line + 4.0), vec2(space.width() - 16.0, 44.0));
             self.film_strip(ui, bar, &path, duration);
             self.trim_bar(ui, bar, id, duration);
+            if let Some((from, to)) = span {
+                // When the selected layer shows.
+                let x = |at: f64| bar.left() + bar.width() * (at / duration).clamp(0.0, 1.0) as f32;
+                let shown = Rect::from_x_y_ranges(x(from)..=x(to.unwrap_or(duration)), bar.bottom() + 2.0..=bar.bottom() + 6.0);
+                ui.painter().rect_filled(shown, 2.0, p.accent_ink);
+            }
             line = bar.bottom() + 8.0;
         }
         let row = Rect::from_min_size(pos2(space.left(), line), vec2(space.width(), 32.0));
         ui.scope_builder(UiBuilder::new().max_rect(row).layout(Layout::right_to_left(Align::Center)), |ui| {
+            if editing {
+                self.editor_row(ui, &format!("{}  ·  ", self.keeps(id, duration)));
+                return;
+            }
             let copies = film && self.settings.cut_only;
             let tip = "Makes a small piece with your settings, so you see what you will get. Drag the line \
                        over the picture to compare.";
@@ -278,6 +321,9 @@ impl App {
                 if button(ui, None, &text, Weight::Normal).on_hover_text(tip).clicked() {
                     self.stage.zoom = if real { None } else { Some(vec2(0.5, 0.5)) };
                 }
+            }
+            if self.stage.comparing && button(ui, None, "Edit", Weight::Normal).clicked() {
+                self.stage.comparing = false;
             }
             if film && icon_button(ui, Icon::Image, "Save this frame as a picture").clicked() {
                 self.act(ui.ctx(), Action::SaveFrame(self.stage.at));
@@ -373,6 +419,8 @@ impl App {
     /// anywhere else to look around.
     fn trim_bar(&mut self, ui: &Ui, bar: Rect, id: JobId, duration: f64) {
         let p = Palette::of(ui.ctx());
+        // The selected layer moves with the arrows.
+        let free = !self.is_editing() || self.layer.is_none();
         let mut stage = std::mem::take(&mut self.stage);
         let Some(cut) = self.cut_mut(id) else { return };
         let (mut start, mut end) = trim_range(cut, duration);
@@ -410,8 +458,8 @@ impl App {
         if !ui.input(|i| i.pointer.primary_down()) {
             stage.grip = None;
         }
-        // Keys only count when no field or slider wants them.
-        if !Popup::is_any_open(ui.ctx()) && ui.memory(|m| m.focused()).is_none_or(|focus| focus == response.id) {
+        // Keys only count when no field, slider or layer wants them.
+        if free && !Popup::is_any_open(ui.ctx()) && ui.memory(|m| m.focused()).is_none_or(|focus| focus == response.id) {
             let (left, right, set_start, set_end, far) = ui.input(|i| (
                 i.num_presses(Key::ArrowLeft), i.num_presses(Key::ArrowRight),
                 i.key_pressed(Key::I), i.key_pressed(Key::O), i.modifiers.shift,
@@ -463,7 +511,7 @@ impl App {
 }
 
 /// One line of facts, cut short when there is no room.
-fn say(ui: &mut Ui, text: &str, color: Color32) {
+pub fn say(ui: &mut Ui, text: &str, color: Color32) {
     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
         ui.add_space(8.0);
         ui.add(Label::new(RichText::new(text).font(mono(12.5)).color(color)).truncate());

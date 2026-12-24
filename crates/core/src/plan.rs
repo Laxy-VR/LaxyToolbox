@@ -5,11 +5,10 @@ use crate::estimate::{
     MIN_VIDEO_KBPS, audio_kbps, fitting_resolution, kbps_for_target, needed_kbps, output_shape,
     suggest_parts, trimmed_duration,
 };
-use crate::gif::gif;
+use crate::gif::{self, Backdrop, gif};
 use crate::gifenc;
-use crate::grade::keep_clear;
-use crate::layers::Canvas;
-use crate::media::{Info, detect_crop, picture_filter};
+use crate::layers::{Canvas, Painting, Surface};
+use crate::media::{Info, detect_crop};
 use crate::options::*;
 use crate::settings::{Settings, Subtitles, Trim};
 use crate::tools;
@@ -17,17 +16,20 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 /// The part of the picture to keep, in source pixels.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct CropBox {
     pub w: u32,
     pub h: u32,
     pub x: u32,
     pub y: u32,
+    /// Degrees that the picture is turned under the box, clockwise.
+    pub turn: f64,
 }
 
 impl CropBox {
     pub(crate) fn filter(self) -> String {
-        format!("crop={}:{}:{}:{}", self.w, self.h, self.x, self.y)
+        let turn = if self.turn == 0.0 { String::new() } else { format!("rotate={:.5},", self.turn.to_radians()) };
+        format!("{turn}crop={}:{}:{}:{}", self.w, self.h, self.x, self.y)
     }
 }
 
@@ -39,7 +41,7 @@ pub struct Source<'a> {
     /// Start and length of the loop, for the GIF tool.
     pub clip: (f64, f64),
     pub crop: Option<CropBox>,
-    /// What is on a GIF.
+    /// What was put on it.
     pub canvas: &'a Canvas,
     /// What comes after it, when several pieces become one file: more parts of
     /// this file, or other files.
@@ -137,7 +139,7 @@ pub fn plan(src: &Source, s: &Settings, outputs: &[PathBuf], scratch: &Path) -> 
     match s.tool {
         Tool::Compress => video(src, s, outputs, scratch),
         Tool::Gif => gif(src, s, first, scratch),
-        Tool::Images => images(src, s, first),
+        Tool::Images => images(src, s, first, scratch),
         Tool::Audio => audio(src, s, first),
         Tool::Download => Err("nothing to encode".into()),
     }
@@ -152,6 +154,8 @@ pub(crate) struct Take<'a> {
     pub seconds: f64,
     /// What to cut away: the box drawn on this file, or the black bars it has.
     pub crop: Option<CropBox>,
+    /// What goes on this one alone. A loop has its own, for all of it.
+    pub painting: Painting<'a>,
 }
 
 pub(crate) fn pieces<'a>(src: &'a Source<'a>) -> impl Iterator<Item = &'a Source<'a>> {
@@ -161,7 +165,7 @@ pub(crate) fn pieces<'a>(src: &'a Source<'a>) -> impl Iterator<Item = &'a Source
 fn takes<'a>(src: &'a Source<'a>, outside: &str) -> Result<Vec<Take<'a>>, String> {
     let take = |src: &'a Source<'a>| {
         let (range, seconds) = segment(src, outside)?;
-        Ok(Take { src, range, seconds, crop: src.crop })
+        Ok(Take { src, range, seconds, crop: src.crop, painting: Painting::default() })
     };
     let takes = pieces(src).map(take).collect::<Result<Vec<_>, String>>()?;
     if takes.len() > 1 && let Some(take) = takes.iter().find(|t| t.seconds <= 0.0) {
@@ -229,21 +233,15 @@ fn video(src: &Source, s: &Settings, outputs: &[PathBuf], scratch: &Path) -> Res
     if s.cut_only {
         return cut(&takes, &outputs[0], seconds, scratch);
     }
-    if s.crop == Crop::BlackBars {
-        let mut last: Option<(&Path, Option<CropBox>)> = None;
-        for take in takes.iter_mut().filter(|t| t.crop.is_none()) {
-            let Source { path, info, .. } = *take.src;
-            let bars = last.filter(|(measured, _)| *measured == path).map(|(_, bars)| bars);
-            take.crop = bars.unwrap_or_else(|| {
-                detect_crop(path, info.duration).filter(|c| is_believable(*c, info))
-            });
-            last = Some((path, take.crop));
-        }
+    if let Subtitles::File(path) = &s.subtitles && !path.exists() {
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        return Err(format!("the subtitles {name} can't be found anymore"));
     }
+    look_at(&mut takes, s)?;
     let speed = s.speed.factor();
     let all = Encode::new(s, &takes, scratch);
     if s.goal == Goal::Quality {
-        return Ok(Plan::once(vec![all.quality(&outputs[0], &takes, seconds / speed, None)]));
+        return Ok(Plan::once(vec![all.quality(&outputs[0], &takes, seconds / speed, None)?]));
     }
 
     let mb = s.size_mb().ok_or("Enter a valid size in MB.")?;
@@ -252,7 +250,8 @@ fn video(src: &Source, s: &Settings, outputs: &[PathBuf], scratch: &Path) -> Res
     let safety = if s.hardware == Hardware::Cpu { 0.95 } else { 0.90 };
     let sound_kbps = f64::from(audio_kbps(sized_audio(s.audio)).unwrap_or(0));
     let budget = |seconds: f64| kbps_for_target(seconds, mb, sound_kbps, safety);
-    let fitting = |kbps| Settings { resolution: fitting_resolution(src.info, s, kbps), ..s.clone() };
+    let crop = takes[0].crop;
+    let fitting = |kbps| Settings { resolution: fitting_resolution(src.info, crop, s, kbps), ..s.clone() };
 
     if s.goal == Goal::Target {
         let kbps = budget(seconds / speed);
@@ -262,7 +261,7 @@ fn video(src: &Source, s: &Settings, outputs: &[PathBuf], scratch: &Path) -> Res
         let fitted = fitting(kbps);
         let encode = Encode { s: &fitted, ..all };
         let shrunk = fitted.resolution != s.resolution;
-        let attempts = encode.fit(&[(&outputs[0], takes.clone())], seconds / speed, kbps, shrunk);
+        let attempts = encode.fit(&[(&outputs[0], takes.clone())], seconds / speed, kbps, shrunk)?;
         return Ok(Plan { attempts, max_bytes });
     }
 
@@ -280,7 +279,41 @@ fn video(src: &Source, s: &Settings, outputs: &[PathBuf], scratch: &Path) -> Res
     let shrunk = fitted.resolution != s.resolution;
     let part = |(i, output)| (output, slice(&takes, i as f64 * each, each));
     let parts: Vec<_> = outputs.iter().enumerate().map(part).collect();
-    Ok(Plan { attempts: encode.fit(&parts, each / speed, kbps, shrunk), max_bytes })
+    Ok(Plan { attempts: encode.fit(&parts, each / speed, kbps, shrunk)?, max_bytes })
+}
+
+/// What has to be read from the files first: their black bars, and the pictures
+/// that go on them.
+fn look_at(takes: &mut [Take], s: &Settings) -> Result<(), String> {
+    let mut last: Option<(&Path, Option<CropBox>)> = None;
+    for take in takes {
+        take.painting = Painting::new(take.src.canvas)?;
+        if s.crop == Crop::BlackBars && take.crop.is_none() {
+            let Source { path, info, .. } = *take.src;
+            let bars = last.filter(|(measured, _)| *measured == path).map(|(_, bars)| bars);
+            take.crop = bars.unwrap_or_else(|| {
+                detect_crop(path, info.duration).filter(|c| is_believable(*c, info))
+            });
+            last = Some((path, take.crop));
+        }
+    }
+    Ok(())
+}
+
+/// The first frame of a video with everything done to it, for a window to put
+/// layers on.
+pub(crate) fn still(src: &Source, s: &Settings, output: &Path, scratch: &Path) -> Result<(Stage, Backdrop), String> {
+    // A window doesn't show HDR, and this codec can't have it either.
+    let s = &Settings { codec: Codec::H264, fps: Fps::Keep, speed: Speed::X1, ..s.clone() };
+    let mut takes = takes(src, "that moment is outside this video")?;
+    takes.truncate(1);
+    look_at(&mut takes, s)?;
+    let encode = Encode::new(s, &takes, scratch);
+    let args = encode.picture(encode.inputs(&takes), &takes, false)?;
+    let args = args.add(["-frames:v", "1", "-c:v", "ffv1", "-pix_fmt", "bgra", "-an"]);
+    let (w, h, _) = output_shape(src.info, takes[0].crop, s);
+    let about = Backdrop { seconds: src.info.duration, pause: 0.0, fps: 1, size: (w, h), bars: [0, 0] };
+    Ok((args.write(output, 0.0), about))
 }
 
 /// Copied packets can't be cut between keyframes, so every start snaps back.
@@ -356,14 +389,15 @@ pub(crate) fn filter_path(path: &Path) -> String {
 fn find_subtitles(s: &Settings, video: &Path) -> Option<PathBuf> {
     match &s.subtitles {
         Subtitles::Off => None,
-        Subtitles::File(path) => Some(path.clone()).filter(|p| p.exists()),
+        Subtitles::File(path) => Some(path.clone()),
         Subtitles::Auto => {
             ["srt", "ass", "vtt"].iter().map(|ext| video.with_extension(ext)).find(|p| p.exists())
         }
     }
 }
 
-fn video_filters(take: &Take, s: &Settings, ten_bit: bool) -> String {
+/// `painted` is what puts the layers on, for a picture of its final size.
+fn video_filters(take: &Take, s: &Settings, ten_bit: bool, painted: Option<String>) -> String {
     let info = take.src.info;
     let mut chain: Vec<String> = Vec::new();
     // First, because combing survives scaling and looks terrible encoded.
@@ -386,7 +420,7 @@ fn video_filters(take: &Take, s: &Settings, ten_bit: bool) -> String {
     chain.extend(s.rotate.filter().map(Into::into));
     // Before any downscale: it works best on the original pixels.
     chain.extend(s.denoise.filter().map(Into::into));
-    chain.extend(s.resolution.height().map(|h| format!("scale=-2:{h}")));
+    chain.extend(s.resolution.height().map(|h| format!(r"scale=-2:trunc(min({h}\,ih)/2)*2")));
     let fps = s.fps.rate().map(|fps| format!("fps={fps}"));
     let subtitles = find_subtitles(s, take.src.path).map(|path| {
         let burn = format!("subtitles=filename={}", filter_path(&path));
@@ -399,10 +433,10 @@ fn video_filters(take: &Take, s: &Settings, ten_bit: bool) -> String {
         }
     });
     if s.speed == Speed::X1 {
-        chain.extend(fps.into_iter().chain(subtitles));
+        chain.extend(fps.into_iter().chain(painted).chain(subtitles));
     } else {
-        // Subtitles follow the original clock, so they go in before it changes.
-        chain.extend(subtitles);
+        // These follow the original clock, so they go in before it changes.
+        chain.extend(painted.into_iter().chain(subtitles));
         chain.push(format!("setpts=PTS/{}", s.speed.factor()));
         chain.extend(fps);
     }
@@ -438,26 +472,6 @@ fn mix(input: usize, tracks: u32) -> String {
     format!("{inputs}amix=inputs={tracks}:duration=longest:normalize=0")
 }
 
-/// The size of the picture after every filter that changes it.
-fn picture_size(take: &Take, s: &Settings) -> (u32, u32) {
-    let info = take.src.info;
-    let even = |side: f64| ((side / 2.0).round() as u32 * 2).max(2);
-    let (mut w, mut h) = take.crop.map_or((info.width, info.height), |c| (c.w, c.h));
-    match s.crop {
-        _ if take.crop.is_some() => {}
-        Crop::Vertical => w = w.min(h * 9 / 16 / 2 * 2),
-        Crop::Square => (w, h) = (w.min(h), w.min(h)),
-        Crop::Off | Crop::BlackBars => {}
-    }
-    if matches!(s.rotate, Rotate::Left | Rotate::Right) {
-        (w, h) = (h, w);
-    }
-    if let Some(to) = s.resolution.height().filter(|_| h > 0) {
-        (w, h) = (even(f64::from(w) * f64::from(to) / f64::from(h)), to);
-    }
-    (even(f64::from(w)), even(f64::from(h)))
-}
-
 #[derive(Clone, Copy)]
 struct Encode<'a> {
     src: &'a Source<'a>,
@@ -471,8 +485,10 @@ struct Encode<'a> {
 impl<'a> Encode<'a> {
     fn new(s: &'a Settings, takes: &[Take<'a>], scratch: &'a Path) -> Self {
         let first = takes[0].src;
+        // White text on HDR would be as bright as the sun.
+        let glares = |t: &Take| t.src.info.is_hdr() && t.painting.has_colors();
         let alike = |t: &Take| {
-            keeps_10bit(t.src.info, s) && t.src.info.color_transfer == first.info.color_transfer
+            keeps_10bit(t.src.info, s) && t.src.info.color_transfer == first.info.color_transfer && !glares(t)
         };
         Self { src: first, s, scratch, audio: s.audio, ten_bit: takes.iter().all(alike) }
     }
@@ -494,31 +510,60 @@ impl<'a> Encode<'a> {
         args.add(["-pix_fmt", self.pixel_format()])
     }
 
+    /// The files, and then the pictures that go on them.
+    fn inputs(&self, takes: &[Take]) -> Args {
+        takes.iter().fold(Args::inputs(takes), |args, take| take.painting.inputs(args))
+    }
+
+    /// Everything that happens to the picture of take `i`. `input` is the first of
+    /// the pictures that go on it.
+    fn filters(&self, take: &Take, i: usize, input: usize) -> Result<String, String> {
+        let painted = if take.painting.is_empty() { None } else {
+            let (w, h, _) = output_shape(take.src.info, take.crop, self.s);
+            let on = Surface {
+                size: (w, h),
+                letters: (w, h),
+                start: Some(take.range.map_or(0.0, |(start, _)| start)),
+                pixels: if self.ten_bit { "yuv420p10" } else { "yuv420" },
+                scratch: self.scratch,
+            };
+            // Places are counted in pixels, so the size has to be exactly this.
+            Some(format!("scale={w}:{h}{}", take.painting.filters(&on, input, &format!("{i}_"))?))
+        };
+        Ok(video_filters(take, self.s, self.ten_bit, painted))
+    }
+
     /// Everything that happens to the picture. Several takes also bring their
     /// sound along: joining the two apart would let them drift.
-    fn picture(&self, args: Args, takes: &[Take], sound: bool) -> Args {
+    fn picture(&self, args: Args, takes: &[Take], sound: bool) -> Result<Args, String> {
         if let [take] = takes {
-            return args.filter("-vf", &video_filters(take, self.s, self.ten_bit));
+            let filters = self.filters(take, 0, 1)?;
+            return Ok(match take.painting.pictures() {
+                0 => args.filter("-vf", &filters),
+                // -vf only takes one input.
+                _ => args.add(["-filter_complex", &format!("[0:v:0]{filters}[v]"), "-map", "[v]"]),
+            });
         }
         let sound = sound && self.has_sound(takes);
-        let args = args.add(["-filter_complex", &self.join(takes, sound), "-map", "[v]"]);
-        if sound { args.add(["-map", "[a]"]) } else { args }
+        let args = args.add(["-filter_complex", &self.join(takes, sound)?, "-map", "[v]"]);
+        Ok(if sound { args.add(["-map", "[a]"]) } else { args })
     }
 
     fn has_sound(&self, takes: &[Take]) -> bool {
         self.audio != AudioMode::Remove && takes.iter().any(|t| t.src.info.audio_tracks > 0)
     }
 
-    fn join(&self, takes: &[Take], sound: bool) -> String {
+    fn join(&self, takes: &[Take], sound: bool) -> Result<String, String> {
         let s = self.s;
         let shape = is_mixed(takes).then(|| {
-            let (w, h) = picture_size(&takes[0], s);
-            let fps = s.fps.rate().map_or(self.src.info.fps, f64::from);
-            same_shape(w, h, if fps > 0.0 { fps } else { 30.0 }, self.pixel_format())
+            let (w, h, fps) = output_shape(self.src.info, takes[0].crop, s);
+            same_shape(w, h, fps, self.pixel_format())
         });
         let (mut graph, mut order) = (String::new(), String::new());
+        let mut input = takes.len();
         for (i, take) in takes.iter().enumerate() {
-            let filters = video_filters(take, s, self.ten_bit);
+            let filters = self.filters(take, i, input)?;
+            input += take.painting.pictures();
             let chain = [Some(filters).filter(|f| !f.is_empty()), shape.clone()];
             let chain = chain.into_iter().flatten().collect::<Vec<_>>().join(",");
             graph += &format!("[{i}:v:0]{}[v{i}];", if chain.is_empty() { "null" } else { &chain });
@@ -530,12 +575,21 @@ impl<'a> Encode<'a> {
             }
         }
         graph += &format!("{order}concat=n={}:v=1:a={}[v]", takes.len(), u8::from(sound));
-        match (sound, self.audio) {
-            (false, _) => {}
-            (true, AudioMode::Boost) => graph += &format!("[mixed];[mixed]{LOUDNORM}[a]"),
-            (true, _) => graph += "[a]",
+        match self.loudness() {
+            _ if !sound => {}
+            Some(loudness) => graph += &format!("[mixed];[mixed]{loudness}[a]"),
+            None => graph += "[a]",
         }
-        graph
+        Ok(graph)
+    }
+
+    /// How loud it gets. After any speed change, so this is about what will be heard.
+    fn loudness(&self) -> Option<String> {
+        let boost = (self.audio == AudioMode::Boost).then(|| LOUDNORM.to_owned());
+        // Above the loudest there is it would crackle, so the peaks are rounded.
+        let limit = if self.s.volume > 1.0 { ",alimiter=limit=0.95:level=0:latency=1" } else { "" };
+        let volume = (self.s.volume != 1.0).then(|| format!("volume={:.3}{limit}", self.s.volume));
+        boost.into_iter().chain(volume).reduce(|a, b| a + "," + &b)
     }
 
     fn tag(&self, args: Args) -> Args {
@@ -562,9 +616,9 @@ impl<'a> Encode<'a> {
 
     /// One pass at constant quality. `ceiling` caps the bitrate where the
     /// encoder can combine the two.
-    fn quality(&self, output: &Path, takes: &[Take], seconds: f64, ceiling: Option<u32>) -> Stage {
+    fn quality(&self, output: &Path, takes: &[Take], seconds: f64, ceiling: Option<u32>) -> Result<Stage, String> {
         let q = self.quality_value().to_string();
-        let mut args = Args::inputs(takes).add(["-c:v", self.encoder()]);
+        let mut args = self.inputs(takes).add(["-c:v", self.encoder()]);
         args = match self.s.hardware {
             Hardware::Cpu => args.add(["-preset", &self.preset(), "-crf", &q]),
             Hardware::Nvenc => {
@@ -590,8 +644,8 @@ impl<'a> Encode<'a> {
         if let Some(cap) = ceiling.filter(|_| caps) {
             args = args.add(["-maxrate", &format!("{cap}k"), "-bufsize", &format!("{}k", 2 * cap)]);
         }
-        let args = self.picture(self.tag(self.pixels(args)), takes, true);
-        self.sound(args, takes).write(output, seconds)
+        let args = self.picture(self.tag(self.pixels(args)), takes, true)?;
+        Ok(self.sound(args, takes).write(output, seconds))
     }
 
     /// Stay under `kbps` in every part. When that is far more than this video
@@ -599,36 +653,39 @@ impl<'a> Encode<'a> {
     /// 500 MB target), so first try constant quality with the limit as a
     /// ceiling. A short, busy clip can still end up over it that way. When it was
     /// `shrunk` to fit there is no room by definition, and all of it is used.
-    fn fit(self, parts: &[(&PathBuf, Vec<Take>)], seconds: f64, kbps: f64, shrunk: bool) -> Vec<Attempt> {
-        let needed = needed_kbps(self.src.info, self.s, output_shape(self.src.info, self.s));
+    fn fit(self, parts: &[(&PathBuf, Vec<Take>)], seconds: f64, kbps: f64, shrunk: bool) -> Result<Vec<Attempt>, String> {
+        let shape = output_shape(self.src.info, parts[0].1[0].crop, self.s);
+        let needed = needed_kbps(self.src.info, self.s, shape);
         let mut attempts = Vec::new();
         if !shrunk && needed > 0.0 && needed * 1.2 <= kbps {
             // 500 MB for 3 seconds would overflow ffmpeg's 32 bit buffer size.
             let ceiling = Some(kbps.min(needed * 4.0) as u32);
             let stages = parts.iter().map(|(to, takes)| self.quality(to, takes, seconds, ceiling));
-            attempts.push(stages.collect::<Vec<_>>().into());
+            attempts.push(stages.collect::<Result<Vec<_>, _>>()?.into());
         }
         let exact = Self { audio: sized_audio(self.audio), ..self };
-        let stages = parts.iter().enumerate();
-        let stages = stages.flat_map(|(i, (to, takes))| exact.sized(to, takes, seconds, kbps as u32, i));
-        attempts.push(stages.collect::<Vec<_>>().into());
-        attempts
+        let mut stages = Vec::new();
+        for (i, (to, takes)) in parts.iter().enumerate() {
+            stages.extend(exact.sized(to, takes, seconds, kbps as u32, i)?);
+        }
+        attempts.push(stages.into());
+        Ok(attempts)
     }
 
     /// Aim for a bitrate. x264 and x265 look at the whole video first.
-    fn sized(&self, output: &Path, takes: &[Take], seconds: f64, kbps: u32, part: usize) -> Vec<Stage> {
+    fn sized(&self, output: &Path, takes: &[Take], seconds: f64, kbps: u32, part: usize) -> Result<Vec<Stage>, String> {
         let rate = format!("{kbps}k");
-        let args = || Args::inputs(takes).add(["-c:v", self.encoder()]);
+        let args = || self.inputs(takes).add(["-c:v", self.encoder()]);
         if self.s.hardware == Hardware::Cpu {
             let args = || self.pixels(args().add(["-preset", &self.preset(), "-b:v", &rate]));
             if self.s.codec == Codec::Av1 {
-                let args = self.picture(args(), takes, true);
-                return vec![self.sound(args, takes).write(output, seconds)];
+                let args = self.picture(args(), takes, true)?;
+                return Ok(vec![self.sound(args, takes).write(output, seconds)]);
             }
             let stats = self.scratch.join(format!("pass{part}"));
             let pass = |n: u8| {
-                let args = self.picture(args(), takes, n == 2);
-                if self.s.codec == Codec::H265 {
+                let args = self.picture(args(), takes, n == 2)?;
+                Ok::<_, String>(if self.s.codec == Codec::H265 {
                     // x265 ignores -passlogfile and would litter the working folder.
                     let stats = stats.to_string_lossy();
                     let stats = if cfg!(windows) { stats.replace('\\', "/") } else { stats.into() };
@@ -636,16 +693,16 @@ impl<'a> Encode<'a> {
                     args.add(["-x265-params", &format!("pass={n}:stats={stats}")])
                 } else {
                     args.add(["-pass", &n.to_string(), "-passlogfile"]).add([&stats])
-                }
+                })
             };
             let null = Path::new(if cfg!(windows) { "nul" } else { "/dev/null" });
-            let first = pass(1)
+            let first = pass(1)?
                 .add(["-an", "-progress", "pipe:1", "-nostats", "-f", "null"])
                 .add([null]);
-            return vec![
+            return Ok(vec![
                 Stage { cmd: first.0, seconds, gif: None },
-                self.sound(self.tag(pass(2)), takes).write(output, seconds),
-            ];
+                self.sound(self.tag(pass(2)?), takes).write(output, seconds),
+            ]);
         }
         let args = match self.s.hardware {
             Hardware::Amf => args().add(["-quality", "quality", "-rc", "vbr_peak"]),
@@ -657,8 +714,8 @@ impl<'a> Encode<'a> {
         if self.s.hardware == Hardware::Nvenc {
             args = args.add(["-multipass", "fullres"]);
         }
-        let args = self.picture(self.tag(self.pixels(args)), takes, true);
-        vec![self.sound(args, takes).write(output, seconds)]
+        let args = self.picture(self.tag(self.pixels(args)), takes, true)?;
+        Ok(vec![self.sound(args, takes).write(output, seconds)])
     }
 
     /// Which audio goes in, and how.
@@ -666,6 +723,7 @@ impl<'a> Encode<'a> {
         let tempo = atempo(self.s.speed.factor());
         let boost = self.audio == AudioMode::Boost;
         let aac = |args: Args| {
+            // It works at 192 kHz inside.
             let args = if boost { args.add(["-ar", "48000"]) } else { args };
             args.add(["-c:a", "aac", "-b:a", &format!("{}k", audio_kbps(self.audio).unwrap_or(192))])
         };
@@ -677,20 +735,21 @@ impl<'a> Encode<'a> {
             return aac(args);
         }
         let mut chain = tempo;
-        if boost {
-            // After any speed change, so it measures what will be heard. It
-            // resamples to 192 kHz inside, hence the -ar above.
-            chain.push(LOUDNORM.into());
-        }
+        chain.extend(self.loudness());
+        let painted = takes[0].painting.pictures() > 0;
+        // With pictures on it, the finished one has already been picked.
+        let picked = |args: Args| if painted { args } else { args.add(["-map", "0:v:0"]) };
         let tracks = self.src.info.audio_tracks;
         if self.s.audio_track == AudioTrack::Mix && tracks > 1 {
             chain.insert(0, mix(0, tracks));
             let graph = format!("{}[aout]", chain.join(","));
-            return aac(args.add(["-filter_complex", &graph, "-map", "0:v:0", "-map", "[aout]"]));
+            return aac(picked(args.add(["-filter_complex", &graph])).add(["-map", "[aout]"]));
         }
         let args = match self.s.audio_track.index() {
             // The ? keeps files with fewer tracks working in a batch.
-            Some(track) => args.add(["-map", "0:v:0", "-map", &format!("0:a:{track}?")]),
+            Some(track) => picked(args).add(["-map", &format!("0:a:{track}?")]),
+            // Not the sound of a video that was put on it.
+            None if painted => args.add(["-map", "0:a:0?"]),
             None => args,
         };
         if chain.is_empty() && self.audio == AudioMode::Copy {
@@ -699,6 +758,9 @@ impl<'a> Encode<'a> {
         aac(args.filter("-af", &chain.join(",")))
     }
 }
+
+/// ffmpeg itself makes mono 3 dB softer when it becomes stereo.
+pub(crate) const MONO_TO_STEREO: &str = "aformat=sample_fmts=fltp,pan=stereo|c0=c0|c1=c0";
 
 /// The sound of one take, ready to follow another. Silence where there is none.
 fn joined_sound(input: usize, take: &Take, track: AudioTrack, speed: f64) -> String {
@@ -709,6 +771,9 @@ fn joined_sound(input: usize, take: &Take, track: AudioTrack, speed: f64) -> Str
     }
     let mut chain = match track {
         AudioTrack::Mix if tracks > 1 => vec![mix(input, tracks)],
+        _ if take.src.info.audio_channels.get(index as usize) == Some(&1) => {
+            vec![format!("[{input}:a:{index}]{MONO_TO_STEREO}")]
+        }
         _ => vec![format!("[{input}:a:{index}]anull")],
     };
     chain.extend(atempo(speed));
@@ -746,7 +811,7 @@ fn quality_ladder(format: ImgFormat) -> &'static [u32] {
     }
 }
 
-fn images(src: &Source, s: &Settings, output: &Path) -> Result<Plan, String> {
+fn images(src: &Source, s: &Settings, output: &Path, scratch: &Path) -> Result<Plan, String> {
     let ladder = quality_ladder(s.img_format);
     let chosen = match s.img_quality {
         ImgQuality::High => 0,
@@ -755,72 +820,17 @@ fn images(src: &Source, s: &Settings, output: &Path) -> Result<Plan, String> {
     };
     let from_chosen = &ladder[chosen.min(ladder.len() - 1)..];
     let Some(kilobytes) = s.img_max.kilobytes() else {
-        return Ok(Plan::once(vec![image(src, s, output, from_chosen[0], None)?]));
+        return Ok(Plan::once(gif::image(src, s, output, scratch, &[(from_chosen[0], 1.0)])?));
     };
-    // First lower the quality, then make the picture smaller.
+    // First lower the quality, then make the picture smaller, unless its pixels
+    // were typed in.
     let worst = ladder[ladder.len() - 1];
-    let lower = from_chosen.iter().map(|q| (*q, None));
-    let smaller = [0.85, 0.7, 0.55, 0.4, 0.3].map(|scale| (worst, Some(scale)));
-    let attempts = lower.chain(smaller).map(|(q, scale)| Ok(vec![image(src, s, output, q, scale)?].into()));
-    Ok(Plan { attempts: attempts.collect::<Result<_, String>>()?, max_bytes: Some(kilobytes * 1024) })
-}
-
-fn image(src: &Source, s: &Settings, output: &Path, q: u32, shrink: Option<f64>) -> Result<Stage, String> {
-    let avif = s.img_format == ImgFormat::Avif;
-    let scale = |f: f64| format!("scale=trunc(iw*{f}/2)*2:trunc(ih*{f}/2)*2:flags=lanczos");
-    let mut chain: Vec<String> = Vec::new();
-    if matches!(s.img_format, ImgFormat::Jpeg | ImgFormat::Avif) && src.info.may_be_transparent() {
-        // ffmpeg would put the picture on black.
-        chain.push(
-            "format=rgba,split[pic][bg];[bg]lutrgb=r=255:g=255:b=255:a=255[white];\
-             [white][pic]overlay=format=auto"
-                .into(),
-        );
-    }
-    chain.extend(src.crop.map(CropBox::filter));
-    chain.extend(s.img_rotate.filter().map(Into::into));
-    chain.extend(match s.img_resize {
-        ImgResize::Keep => None,
-        ImgResize::X2 => Some(scale(2.0)),
-        ImgResize::X15 => Some(scale(1.5)),
-        ImgResize::X05 => Some(scale(0.5)),
-        ImgResize::Max2160 | ImgResize::Max1080 | ImgResize::Max720 => {
-            let h = match s.img_resize {
-                ImgResize::Max2160 => 2160,
-                ImgResize::Max1080 => 1080,
-                _ => 720,
-            };
-            Some(if avif {
-                format!(r"scale=-2:trunc(min({h}\,ih)/2)*2:flags=lanczos")
-            } else {
-                format!(r"scale=-2:min({h}\,ih):flags=lanczos")
-            })
-        }
-    });
-    // shortcut: the looks that go by width (blur, blocks) take that of the source.
-    let grade = s.img_grade.filters(f64::from(src.crop.map_or(src.info.width, |c| c.w)))?.join(",");
-    if !grade.is_empty() {
-        let clear = src.info.may_be_transparent() && matches!(s.img_format, ImgFormat::Webp | ImgFormat::Png);
-        chain.push(if clear { keep_clear(&grade, false) } else { grade });
-    }
-    chain.extend(shrink.map(scale));
-    // AVIF is written as 4:2:0, which needs even sides.
-    if avif && !chain.iter().any(|f| f.starts_with("scale")) {
-        chain.push("scale=trunc(iw/2)*2:trunc(ih/2)*2".into());
-    }
-    let q = q.to_string();
-    let args = Args::input(src.path, None).add(picture_filter(src.info.tile_group, &chain.join(",")));
-    let args = match s.img_format {
-        ImgFormat::Webp => args.add(["-c:v", "libwebp", "-quality", &q]),
-        ImgFormat::Avif => args.add([
-            "-c:v", "libaom-av1", "-crf", &q, "-b:v", "0", "-still-picture", "1", "-pix_fmt",
-            "yuv420p",
-        ]),
-        ImgFormat::Jpeg => args.add(["-c:v", "mjpeg", "-q:v", &q, "-pix_fmt", "yuvj420p"]),
-        ImgFormat::Png => args.add(["-c:v", "png"]),
-    };
-    let args = if s.img_strip { args.add(["-map_metadata", "-1"]) } else { args };
-    Ok(args.add(["-frames:v", "1"]).write(output, 0.0))
+    let lower = from_chosen.iter().map(|q| (*q, 1.0));
+    let typed = s.img_custom() != (None, None);
+    let smaller = [0.85, 0.7, 0.55, 0.4, 0.3].iter().filter(|_| !typed).map(|shrink| (worst, *shrink));
+    let tries: Vec<_> = lower.chain(smaller).collect();
+    let stages = gif::image(src, s, output, scratch, &tries)?;
+    Ok(Plan { attempts: stages.into_iter().map(|stage| vec![stage].into()).collect(), max_bytes: Some(kilobytes * 1024) })
 }
 
 // ---- Audio ----
@@ -867,7 +877,7 @@ fn audio(src: &Source, s: &Settings, output: &Path) -> Result<Plan, String> {
     Ok(Plan::once(vec![encoded(args, s).write(output, seconds / speed)]))
 }
 
-fn encoded(args: Args, s: &Settings) -> Args {
+pub(crate) fn encoded(args: Args, s: &Settings) -> Args {
     let args = if s.aud_normalize { args.add(["-ar", "48000"]) } else { args };
     let args = args.add(["-c:a", audio_encoder(s.aud_format)]);
     if s.aud_format.is_lossy() {
@@ -919,23 +929,7 @@ pub fn outputs(src: &Source, s: &Settings, folder: Option<&Path>) -> Vec<PathBuf
             GifFormat::Apng => ".png",
             GifFormat::Frames => "_frames",
         }),
-        Tool::Audio => converted(match s.aud_format {
-            AudFormat::Mp3 => ".mp3",
-            AudFormat::M4a => ".m4a",
-            // Opus, in the container that players and Discord recognise.
-            AudFormat::Opus => ".ogg",
-            AudFormat::Flac => ".flac",
-            AudFormat::Wav => ".wav",
-            // A container that holds the source's own codec.
-            AudFormat::Copy => match src.info.audio_codec.as_deref() {
-                Some("aac" | "alac") => ".m4a",
-                Some("mp3") => ".mp3",
-                Some("opus" | "vorbis") => ".ogg",
-                Some("flac") => ".flac",
-                Some(pcm) if pcm.starts_with("pcm_") => ".wav",
-                _ => ".mka",
-            },
-        }),
+        Tool::Audio => converted(ending(s.aud_format, src.info.audio_codec.as_deref())),
         Tool::Compress if s.cut_only => {
             let ext = src.path.extension().map_or("mp4".into(), |e| e.to_string_lossy());
             vec![named(format!("_cut.{ext}"))]
@@ -952,10 +946,31 @@ pub fn outputs(src: &Source, s: &Settings, folder: Option<&Path>) -> Vec<PathBuf
             let seconds = pieces(src).map(|p| trimmed_duration(p.info.duration, p.trim));
             let seconds = seconds.sum::<f64>() / s.speed.factor();
             let parts = s.parts.count().unwrap_or_else(|| {
-                suggest_parts(seconds, s.size_mb().unwrap_or(0.0), output_shape(src.info, s))
+                suggest_parts(seconds, s.size_mb().unwrap_or(0.0), output_shape(src.info, src.crop, s))
             });
             (1..=parts).map(|i| named(format!("_part{i}_{codec}.mp4"))).collect()
         }
+    }
+}
+
+/// What the name of an audio file ends with. `codec` is that of the source.
+pub(crate) fn ending(format: AudFormat, codec: Option<&str>) -> &'static str {
+    match format {
+        AudFormat::Mp3 => ".mp3",
+        AudFormat::M4a => ".m4a",
+        // Opus, in the container that players and Discord recognise.
+        AudFormat::Opus => ".ogg",
+        AudFormat::Flac => ".flac",
+        AudFormat::Wav => ".wav",
+        // A container that holds the source's own codec.
+        AudFormat::Copy => match codec {
+            Some("aac" | "alac") => ".m4a",
+            Some("mp3") => ".mp3",
+            Some("opus" | "vorbis") => ".ogg",
+            Some("flac") => ".flac",
+            Some(pcm) if pcm.starts_with("pcm_") => ".wav",
+            _ => ".mka",
+        },
     }
 }
 
@@ -982,6 +997,7 @@ pub fn free_path(path: &Path, taken: impl Fn(&Path) -> bool) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::layers::{Layer, What};
 
     fn text(stage: &Stage) -> String {
         stage.cmd.iter().map(|a| a.to_string_lossy()).collect::<Vec<_>>().join(" ")
@@ -1000,7 +1016,7 @@ mod tests {
     fn commands(info: &Info, s: &Settings) -> Vec<String> {
         let path = Path::new("/v/clip.mp4");
         let trim = s.cut.parts().unwrap().first().copied();
-        let src = Source { trim, ..source(path, info) };
+        let src = Source { trim, canvas: s.cut.on(s.tool), ..source(path, info) };
         let plan = plan(&src, s, &outputs(&src, s, None), Path::new("/tmp/x")).unwrap();
         plan.attempts.iter().flat_map(|a| &a.stages).map(text).collect()
     }
@@ -1031,6 +1047,14 @@ mod tests {
         let with = |codec| commands(&hdr, &Settings { codec, ..Default::default() }).remove(0);
         assert!(with(Codec::H265).contains("yuv420p10le") && !with(Codec::H265).contains("tonemap"));
         assert!(with(Codec::H264).contains("tonemap"));
+        // White text would glare, but a blur has no colors of its own.
+        let mut s = Settings::default();
+        let cover = |how| What::Cover { how, width: 0.2, height: 0.2, strength: 0.5, color: [255; 3] };
+        for (how, kept) in [(Cover::Solid, false), (Cover::Blur, true)] {
+            s.cut.film.layers = vec![Layer::new(1, cover(how), 0.5, 0.5)];
+            let cmd = commands(&hdr, &s).remove(0);
+            assert_eq!((cmd.contains("yuv420p10le"), cmd.contains("tonemap")), (kept, !kept), "{cmd}");
+        }
     }
 
     #[test]
@@ -1039,6 +1063,15 @@ mod tests {
         let cmd = commands(&clip(), &s).remove(0);
         assert!(cmd.contains("[0:a:0][0:a:1]amix=inputs=2:duration=longest:normalize=0[aout]"));
         assert!(cmd.contains("-c:a aac -b:a 192k") && !cmd.contains("copy"));
+    }
+
+    #[test]
+    fn subtitles_that_are_gone_are_missed() {
+        let (path, info) = (Path::new("/v/clip.mp4"), clip());
+        let s = Settings { subtitles: Subtitles::File("/nowhere/lines.srt".into()), ..Default::default() };
+        let src = source(path, &info);
+        let problem = plan(&src, &s, &outputs(&src, &s, None), Path::new("/tmp/x")).unwrap_err();
+        assert!(problem.contains("lines.srt"), "{problem}");
     }
 
     #[test]
@@ -1070,6 +1103,17 @@ mod tests {
     }
 
     #[test]
+    fn a_picture_with_typed_pixels_keeps_them_and_tiles_go_together() {
+        let mut s = Settings { tool: Tool::Images, img_max: ImgMax::Kb256, ..Default::default() };
+        (s.img_resize, s.img_custom_w) = (ImgResize::Custom, "128".into());
+        let info = Info { tile_group: Some(1), ..clip() };
+        let tries = commands(&info, &s);
+        assert!(tries.len() == 5 && tries.iter().all(|cmd| cmd.contains("[0:g:1]scale=128:72:")), "{tries:?}");
+        s.img_resize = ImgResize::Keep;
+        assert!(commands(&info, &s)[0].contains("[0:g:1]null "));
+    }
+
+    #[test]
     fn a_split_can_cross_the_seam_between_two_parts() {
         let info = clip();
         let mut src = Source { trim: Some((2.0, Some(8.0))), ..source(Path::new("/v/a.mp4"), &info) };
@@ -1089,8 +1133,15 @@ mod tests {
         let s = Settings { goal: Goal::Target, size: "2".into(), ..Default::default() };
         let auto = commands(&clip(), &s);
         assert!(auto[0].contains("scale=-2:"), "{}", auto[0]);
-        let picked = commands(&clip(), &Settings { resolution: Resolution::P1080, ..s });
-        assert!(picked[0].contains("scale=-2:1080"));
+        let s = Settings { resolution: Resolution::P1080, ..s };
+        let picked = commands(&clip(), &s);
+        assert!(picked[0].contains(r"scale=-2:trunc(min(1080\,ih)/2)*2"));
+        // A box that was drawn on it can be smaller than any of them.
+        let s = Settings { resolution: Resolution::Keep, ..s };
+        let (path, info) = (Path::new("/v/a.mp4"), clip());
+        let src = Source { crop: Some(CropBox { w: 600, h: 400, x: 0, y: 0, turn: 0.0 }), ..source(path, &info) };
+        let boxed = plan(&src, &s, &outputs(&src, &s, None), Path::new("/tmp/x")).unwrap();
+        assert!(!text(&boxed.attempts[0].stages[0]).contains("scale"));
     }
 
     #[test]

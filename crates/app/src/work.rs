@@ -2,14 +2,17 @@
 //! ask for a repaint, and the app picks it up on its next frame.
 
 use crate::app::JobId;
+use crate::player::Sound;
 use eframe::egui::{ColorImage, Context, TextureHandle, TextureOptions, Vec2, vec2};
-use laxy_core::convert::{Done, backdrop, convert};
+use laxy_core::convert::{Done, backdrop, convert, export};
 use laxy_core::download::{self, Event, Request};
+use laxy_core::errors::explain;
 use laxy_core::estimate::loop_fps;
 use laxy_core::gif::Backdrop;
 use laxy_core::handoff;
 use laxy_core::layers::{Canvas, Words, draw_text};
 use laxy_core::media::{self, Info, Kind, Movie};
+use laxy_core::mix::{Recipe, Recording};
 use laxy_core::options::{Goal, Hardware, Tool};
 use laxy_core::plan::{CropBox, Source, outputs};
 use laxy_core::run::Failure;
@@ -17,7 +20,7 @@ use laxy_core::settings::{Cut, Settings, Trim};
 use laxy_core::tools::{self, Gpu, Scratch};
 use laxy_core::update::{self, Update};
 use std::collections::HashMap;
-use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -49,6 +52,10 @@ pub enum Msg {
     Art(u32, Option<Art>),
     /// The names of every font on this computer.
     Fonts(Vec<String>),
+    /// For the audio editor.
+    Recordings(Vec<Arc<Recording>>),
+    /// The mix is a file now.
+    Exported(PathBuf, Result<Done, Failure>),
     Picked(Pick, Vec<PathBuf>),
     Gpu(Gpu),
     Update(Update),
@@ -75,6 +82,26 @@ fn decode(png: &[u8]) -> Option<ColorImage> {
     let img = image::load_from_memory(png).ok()?.into_rgba8();
     let size = [img.width() as usize, img.height() as usize];
     Some(ColorImage::from_rgba_unmultiplied(size, img.as_raw()))
+}
+
+/// Put the picture in this file on the clipboard, for programs that don't take
+/// files. On its own thread: a large photo takes a moment.
+pub fn copy_picture(mail: Mail, file: PathBuf) {
+    thread::spawn(move || {
+        let copy = || {
+            if !media::probe(&file).ok()?.still {
+                return Some("This one moves, so it can only be copied as a file.");
+            }
+            // No picture is larger than that.
+            let png = media::frame_png(&file, None, 0.0, Some(16383))?;
+            let image = image::load_from_memory(&png).ok()?.into_rgba8();
+            let (width, height) = (image.width() as usize, image.height() as usize);
+            let image = arboard::ImageData { width, height, bytes: image.into_raw().into() };
+            arboard::Clipboard::new().and_then(|mut clipboard| clipboard.set_image(image)).ok()?;
+            Some("Copied the picture. Paste it anywhere.")
+        };
+        mail.tell(Msg::Say(copy().unwrap_or("Could not copy this picture.").into()));
+    });
 }
 
 /// Reads files a few at a time, so one slow drive doesn't hold up the rest.
@@ -126,6 +153,12 @@ pub struct Task {
 }
 
 impl Task {
+    /// The same without what is drawn on the picture.
+    pub fn bare(&self) -> Self {
+        let canvas = Canvas { layers: Vec::new(), ..self.canvas.clone() };
+        Self { canvas, ..self.clone() }
+    }
+
     pub fn source(&self) -> Source<'_> {
         let Self { trim, clip, crop, .. } = *self;
         let joined = self.joined.iter().map(Self::source).collect();
@@ -135,15 +168,19 @@ impl Task {
     }
 
     fn run(&self, s: &Settings, cancel: &AtomicBool, mail: &Mail) -> Result<Done, Failure> {
-        // A bug that one odd file brings out must not take the others with it.
-        let work = AssertUnwindSafe(|| {
+        guarded(|| {
             convert(&self.source(), s, &self.outputs, cancel, |at, speed| {
                 mail.tell(Msg::Progress(self.id, at, speed));
             })
-        });
-        let broken = |_| Err("The app tripped over this file. errors.log has the details.".to_owned().into());
-        catch_unwind(work).unwrap_or_else(broken)
+        })
     }
+}
+
+/// A bug that one odd file brings out must not take the others with it, or leave
+/// the window waiting for an answer.
+fn guarded<T>(work: impl FnOnce() -> Result<T, Failure>) -> Result<T, Failure> {
+    let broken = |_| Err("The app tripped over this file. errors.log has the details.".to_owned().into());
+    catch_unwind(AssertUnwindSafe(work)).unwrap_or_else(broken)
 }
 
 pub fn run_batch(mail: Mail, tasks: Vec<Task>, s: Settings, cancel: Arc<AtomicBool>) -> JoinHandle<()> {
@@ -155,13 +192,22 @@ pub fn run_batch(mail: Mail, tasks: Vec<Task>, s: Settings, cancel: Arc<AtomicBo
             .app_name("Laxy's Toolbox")
             .app_reverse_domain("nl.laxy.toolbox")
             .create();
-        for task in tasks {
-            if cancel.load(Ordering::Relaxed) {
-                break;
+        // One picture or song leaves most of the processor alone, so a few go at
+        // the same time. Not more, a large photo takes hundreds of MB.
+        let cores = thread::available_parallelism().map_or(1, |cores| cores.get());
+        let hands = if matches!(s.tool, Tool::Images | Tool::Audio) { (cores / 2).clamp(1, 4) } else { 1 };
+        let todo = Mutex::new(tasks.into_iter());
+        let next = || todo.lock().unwrap_or_else(PoisonError::into_inner).next().filter(|_| !cancel.load(Ordering::Relaxed));
+        thread::scope(|scope| {
+            for _ in 0..hands {
+                scope.spawn(|| {
+                    while let Some(task) = next() {
+                        mail.tell(Msg::Progress(task.id, 0.0, None));
+                        mail.tell(Msg::Finished(task.id, task.run(&s, &cancel, &mail)));
+                    }
+                });
             }
-            mail.tell(Msg::Progress(task.id, 0.0, None));
-            mail.tell(Msg::Finished(task.id, task.run(&s, &cancel, &mail)));
-        }
+        });
         mail.tell(Msg::BatchOver);
     })
 }
@@ -173,32 +219,37 @@ pub fn run_sample(mail: Mail, mut task: Task, s: &Settings, cancel: Arc<AtomicBo
     task.trim = Some((start, Some(start + 5.0)));
     task.joined.clear();
     thread::spawn(move || {
-        let done = convert(&task.source(), &s, &task.outputs, &cancel, |_, _| {});
+        let done = guarded(|| convert(&task.source(), &s, &task.outputs, &cancel, |_, _| {}));
         mail.tell(Msg::Sample(done.map(|_| task.outputs.remove(0))));
     })
 }
 
 /// Make the loop for real and read it back, so what plays in the window is what
 /// the file will be, down to its size. With `renew`, first what is under its
-/// layers.
+/// layers. A video is only drawn, not encoded.
 pub fn run_loop(mail: Mail, run: u64, task: Task, s: Settings, renew: bool, cancel: Arc<AtomicBool>) -> JoinHandle<()> {
     thread::spawn(move || {
         let make = || {
             let frames = if renew {
-                let (movie, about) = backdrop(&task.source(), &s, &cancel)?;
-                let frames = movie.frames.len();
+                let (movie, about) = backdrop(&task.bare().source(), &s, &cancel)?;
+                let frames = movie.frames();
                 mail.tell(Msg::Backdrop(run, movie, about));
                 Some(frames)
             } else {
                 None
             };
+            if s.tool == Tool::Compress {
+                let (movie, _) = backdrop(&task.source(), &s, &cancel)?;
+                return Ok((movie, Done { size: 0, over_limit: false }));
+            }
             let done = convert(&task.source(), &s, &task.outputs, &cancel, |_, _| {})?;
             let fps = f64::from(loop_fps(&task.info, &s));
-            let seconds = frames.map_or(10.0, |frames| frames as f64 / fps);
+            let all = if s.tool == Tool::Images { 1.0 } else { 10.0 };
+            let seconds = frames.map_or(all, |frames| frames as f64 / fps);
             let movie = media::movie(&task.outputs[0], fps, seconds);
             Ok((movie.ok_or_else(|| "This loop could not be played.".to_owned())?, done))
         };
-        let made = make();
+        let made = guarded(make);
         let _ = std::fs::remove_file(&task.outputs[0]);
         mail.tell(Msg::Loop(run, made));
     })
@@ -250,6 +301,12 @@ impl Redo {
     pub fn forget(&mut self) {
         self.stop();
         (self.recipe, self.changed) = (None, None);
+    }
+
+    /// Whether this is the run that is wanted now. One that was stopped can still
+    /// say something, about how things were before.
+    pub fn is_on(&self, run: u64) -> bool {
+        self.run == run && self.cancel.is_some()
     }
 
     /// The run is finished.
@@ -307,7 +364,7 @@ pub fn run_compare(
     // What this graphics card takes.
     let side = mail.ctx.input(|i| i.max_texture_side).min(4096) as u32;
     thread::spawn(move || {
-        let make = |s: &Settings| -> Result<Made, Failure> {
+        let make = |task: &Task, s: &Settings| -> Result<Made, Failure> {
             let scratch = Scratch::new(&std::env::temp_dir()).map_err(|e| e.to_string())?;
             let files = outputs(&task.source(), s, Some(&scratch.0));
             let done = convert(&task.source(), s, &files, &cancel, |_, _| {})?;
@@ -317,8 +374,62 @@ pub fn run_compare(
             let info = media::probe(&files[0])?;
             Ok(Made { image, shape: (info.width, info.height), bytes: done.size })
         };
-        let both = || Ok(Compared { before: plain.as_ref().map(make).transpose()?, after: make(&s)? });
-        mail.tell(Msg::Compared(run, both()));
+        let both = || thread::scope(|scope| {
+            let before = scope.spawn(|| plain.as_ref().map(|plain| make(&task.bare(), plain)).transpose());
+            let after = make(&task, &s)?;
+            Ok(Compared { before: before.join().unwrap_or_else(|panic| resume_unwind(panic))?, after })
+        });
+        mail.tell(Msg::Compared(run, guarded(both)));
+    })
+}
+
+/// See what these files have for the audio editor, and then how loud it is.
+pub fn read_recordings(mail: Mail, files: Vec<PathBuf>) {
+    thread::spawn(move || {
+        let mut all = Vec::new();
+        for file in files {
+            match Recording::all(&file) {
+                Ok(found) => {
+                    all.extend(found.clone());
+                    mail.tell(Msg::Recordings(found));
+                }
+                Err(problem) => {
+                    let name = file.file_name().unwrap_or_default().to_string_lossy();
+                    mail.tell(Msg::Say(format!("{name}: {problem}")));
+                }
+            }
+        }
+        for recording in all {
+            // Without it there is only no wave to see.
+            let _ = recording.listen();
+            mail.ctx.request_repaint();
+        }
+    });
+}
+
+/// Make a mix to play. It can already be used while it comes in.
+pub fn render(mail: Mail, recipe: Recipe, sound: Arc<Sound>, cancel: Arc<AtomicBool>) -> JoinHandle<()> {
+    thread::spawn(move || {
+        let (ctx, into) = (mail.ctx.clone(), sound.clone());
+        let done = recipe.render(&cancel, move |out| into.fill(out, || ctx.request_repaint()));
+        if let Err(Failure::Failed(log)) = done {
+            sound.broken.store(true, Ordering::Relaxed);
+            mail.tell(Msg::Say(format!("This can't be played: {}", explain(&log))));
+        }
+    })
+}
+
+pub fn run_export(
+    mail: Mail,
+    id: JobId,
+    recipe: Recipe,
+    s: Settings,
+    file: PathBuf,
+    cancel: Arc<AtomicBool>,
+) -> JoinHandle<()> {
+    thread::spawn(move || {
+        let done = guarded(|| export(&recipe, &s, &file, &cancel, |at, speed| mail.tell(Msg::Progress(id, at, speed))));
+        mail.tell(Msg::Exported(file, done));
     })
 }
 
@@ -379,7 +490,7 @@ pub fn draw_layer(mail: Mail, layer: u32, subject: Subject, folder: Option<PathB
                 } else {
                     let movie = media::movie(&path, fps, info.duration.min(20.0))?;
                     let size = [movie.width, movie.height];
-                    movie.frames.iter().map(|frame| ColorImage::from_rgba_unmultiplied(size, frame)).collect()
+                    (0..movie.frames()).map(|n| ColorImage::from_rgba_unmultiplied(size, movie.frame(n))).collect()
                 };
                 let size = vec2(info.width as f32, info.height as f32);
                 Some(Art { frames, fps, size, offset: Vec2::ZERO, words_size: 1.0, short_side: 1.0 })

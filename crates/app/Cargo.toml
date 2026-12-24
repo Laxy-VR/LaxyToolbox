@@ -23,6 +23,7 @@ opener = { version = "0.9", features = ["reveal"] }
 raw-window-handle = "0.6"
 serde_json = "1.0.157"
 zstd = { version = "0.13", optional = true, default-features = false }
+cpal = "0.18.2"
 
 [build-dependencies]
 winresource = "0.1"
@@ -44,5 +45,6 @@ eframe = { version = "0.38.1", default-features = false, features = ["wgpu_no_de
 wgpu = { version = "30", default-features = false, features = ["std", "parking_lot", "dx12", "wgsl"] }
 windows = { version = "0.62", features = [
     "Data_Xml_Dom", "UI_Notifications", "Win32_Foundation", "Win32_System_Com",
-    "Win32_System_Diagnostics_Debug", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging",
+    "Win32_System_Diagnostics_Debug", "Win32_System_LibraryLoader", "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
 ] }

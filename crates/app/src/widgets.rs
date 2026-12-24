@@ -18,8 +18,18 @@ pub fn heading(ui: &mut Ui, text: &str) {
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 7.0;
         ui.label(RichText::new("//").font(mono(12.5)).color(p.accent_ink));
-        ui.label(RichText::new(text).font(mono(12.5)).color(p.ink_2));
+        // There can be the name of a file in it, and those get long.
+        ui.add(Label::new(RichText::new(text).font(mono(12.5)).color(p.ink_2)).truncate());
     });
+}
+
+/// Paint one line from `at` to the right, centered on it, with an ellipsis when
+/// it doesn't fit.
+pub fn short_text(painter: &Painter, at: Pos2, text: String, font: FontId, color: Color32, width: f32) {
+    let mut job = text::LayoutJob::simple_singleline(text, font, color);
+    job.wrap = text::TextWrapping::truncate_at_width(width);
+    let galley = painter.layout_job(job);
+    painter.galley(at - vec2(0.0, galley.size().y / 2.0), galley, color);
 }
 
 /// A label on the left, a control filling the rest.
@@ -190,10 +200,11 @@ pub fn amount(
     show: impl Fn(f64) -> String,
     enabled: bool,
     tip: &str,
-) {
+) -> Response {
     let p = Palette::of(ui.ctx());
     let response = row(ui, label, |ui, label_id| {
-        let width = ui.available_width() - 52.0;
+        // Room for "-20 dB": a line that is too long makes the whole panel wider.
+        let width = ui.available_width() - 60.0;
         let slider = Slider::new(value, range).show_value(false);
         let response = ui.add_enabled_ui(enabled, |ui| slider_style(ui, width, slider)).inner;
         ui.label(RichText::new(show(*value)).font(mono(12.5)).color(if enabled { p.ink } else { p.ink_3 }));
@@ -203,7 +214,7 @@ pub fn amount(
         *value = usual;
     }
     let back = "Double click to put it back.";
-    response.on_hover_text(if tip.is_empty() { back.to_owned() } else { format!("{tip}\n{back}") });
+    response.on_hover_text(if tip.is_empty() { back.to_owned() } else { format!("{tip}\n{back}") })
 }
 
 /// Every hue in a row, as the buttons will look in it. A double click brings

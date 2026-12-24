@@ -84,7 +84,7 @@ impl Cx<'_> {
     fn hardware(&self) -> Vec<Hardware> {
         let chosen = self.s.hardware;
         let works = |hw: Hardware| self.gpus.iter().any(|g| g.hardware == hw && g.codecs.contains(&self.s.codec));
-        // Until the cards have been tried, believe what was saved last time.
+        // Until the cards have been tried, believe what a preset says.
         let offered = |hw: &Hardware| {
             *hw == Hardware::Cpu || works(*hw) || self.gpus_pending && *hw == chosen
         };
@@ -159,6 +159,25 @@ fn colors(ui: &mut Ui, grade: &mut Grade, action: &mut Option<Action>) {
     }
 }
 
+/// Any width and height. While nothing is `typed` the fields say what it will
+/// be `now`, and typing in one is all it takes: then this is true.
+fn pixels(ui: &mut Ui, typed: bool, w: &mut String, h: &mut String, now: Option<(u32, u32)>) -> bool {
+    let hint = |side: Option<u32>| side.map_or("auto".into(), |side| side.to_string());
+    let hints = (hint(now.map(|n| n.0)), hint(now.map(|n| n.1)));
+    let mut new = if typed { (w.clone(), h.clone()) } else { Default::default() };
+    widgets::row(ui, "Pixels", |ui, label| {
+        let across = widgets::field(ui, &mut new.0, &hints.0, 64.0, label);
+        ui.label("×");
+        across | widgets::field(ui, &mut new.1, &hints.1, 64.0, label)
+    })
+    .on_hover_text("Type any width or height. Leave one empty and it follows the shape of the picture.");
+    let started = !typed && new != Default::default();
+    if typed || started {
+        (*w, *h) = new;
+    }
+    started
+}
+
 /// First and last frame of a range, side by side.
 fn frame_pair(ui: &mut Ui, cx: &mut Cx, start: f64, end: f64) {
     let Some(job) = cx.job.filter(|j| j.info.as_ref().is_some_and(|i| i.width > 0)) else { return };
@@ -204,13 +223,13 @@ pub fn fit_image(painter: &Painter, rect: Rect, texture: &TextureHandle, radius:
 /// Whether there is a range to set: with one each, a file has to be selected.
 fn has_range(ui: &mut Ui, cx: &mut Cx) -> bool {
     if cx.several || *cx.same_cut {
-        widgets::check(
-            ui,
-            cx.same_cut,
-            "Same for every file",
-            true,
-            "Off: every file has its own range, and you set it for the selected one.",
-        );
+        let tip = if cx.s.tool == Tool::Audio {
+            "Off: every file has its own range, and you set it for the selected one."
+        } else {
+            "Off: every file has its own range, and its own text and stickers. On: all of them get the \
+             same, like your name in a corner."
+        };
+        widgets::check(ui, cx.same_cut, "Same for every file", true, tip);
     }
     let ready = *cx.same_cut || cx.job.is_some();
     if !ready {
@@ -225,7 +244,7 @@ fn crop(ui: &mut Ui, cx: &mut Cx, enabled: bool) {
     let Some(job) = cx.job.filter(|j| j.info.as_ref().is_some_and(|i| i.width > 0)) else { return };
     let ink = theme::Palette::of(ui.ctx()).ink_2;
     widgets::row(ui, "Crop box", |ui, _| {
-        let text = if job.crop.is_some() { "Change" } else { "Draw on the picture" };
+        let text = if job.crop.is_some() { "Change" } else { "Crop or straighten" };
         let button = |ui: &mut Ui, text| {
             ui.add_enabled_ui(enabled, |ui| widgets::button(ui, None, text, Weight::Normal)).inner
         };

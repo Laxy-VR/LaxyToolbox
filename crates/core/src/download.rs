@@ -209,7 +209,11 @@ fn finished_files(staging: &Path) -> Vec<PathBuf> {
     // "title.f137.mp4" is one half of a video that hasn't been joined yet.
     files.retain(|file| {
         let stem = file.file_stem().unwrap_or_default().to_string_lossy();
-        let half = stem.rsplit_once(".f").is_some_and(|(_, id)| id.starts_with(|c: char| c.is_ascii_digit()));
+        // An id is "137" or "140-drc": the rest of a title has a space or a dot.
+        let is_id = |id: &str| {
+            id.starts_with(|c: char| c.is_ascii_digit()) && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+        };
+        let half = stem.rsplit_once(".f").is_some_and(|(_, id)| is_id(id));
         !half && Kind::of(file) != Some(Kind::Image)
     });
     files.sort_by_key(|file| file.metadata().and_then(|m| m.modified()).ok());
@@ -255,13 +259,13 @@ mod tests {
     #[test]
     fn halves_and_leftovers_are_not_finished() {
         let staging = Scratch::new(&std::env::temp_dir()).unwrap();
-        for name in ["one.mp4", "two.f137.mp4", "two.f140.m4a", "three.mp4.part", "Mr.fox.mp4"] {
+        for name in ["one.mp4", "two.f137.mp4", "two.f140-drc.m4a", "three.mp4.part", "Mr.fox.mp4", "www.f1.com live.mp4"] {
             std::fs::write(staging.0.join(name), "x").unwrap();
         }
         let mut names: Vec<_> =
             finished_files(&staging.0).iter().map(|f| f.file_name().unwrap().to_owned()).collect();
         names.sort();
-        assert_eq!(names, ["Mr.fox.mp4", "one.mp4"]);
+        assert_eq!(names, ["Mr.fox.mp4", "one.mp4", "www.f1.com live.mp4"]);
         let folder = staging.0.clone();
         drop(staging);
         assert!(!folder.exists());

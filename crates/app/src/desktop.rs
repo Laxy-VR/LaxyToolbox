@@ -203,14 +203,18 @@ mod platform {
     use laxy_core::tools::{Scratch, command};
     use windows::Data::Xml::Dom::XmlDocument;
     use windows::UI::Notifications::{ToastNotification, ToastNotificationManager};
-    use windows::Win32::Foundation::HWND;
+    use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
     use windows::Win32::System::Com::{
         CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
     };
     use windows::Win32::System::Diagnostics::Debug::MessageBeep;
-    use windows::Win32::UI::WindowsAndMessaging::MB_ICONASTERISK;
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::Shell::{ITaskbarList3, TBPF_NOPROGRESS, TaskbarList};
-    use windows::core::HSTRING;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetSystemMetrics, ICON_BIG, IMAGE_ICON, LR_SHARED, LoadImageW, MB_ICONASTERISK, SM_CXICON,
+        SendMessageW, WM_SETICON,
+    };
+    use windows::core::{HSTRING, PCWSTR};
 
     /// The name Windows knows the app by when it says something.
     const ID: &str = "Laxy.Toolbox";
@@ -229,7 +233,9 @@ mod platform {
                     .and_then(|bar| bar.HrInit().map(|()| bar))
                     .ok()
             };
-            Some(Self { window: HWND(window as _), taskbar })
+            let window = HWND(window as _);
+            set_icon(window);
+            Some(Self { window, taskbar })
         }
 
         pub fn progress(&self, at: Option<f64>) {
@@ -258,6 +264,20 @@ mod platform {
                     .Show(&ToastNotification::CreateToastNotification(&toast)?)
             };
             let _ = show();
+        }
+    }
+
+    /// The icon in the taskbar. eframe only sets it when it draws a window that is
+    /// already active, and until then there is an empty one.
+    fn set_icon(window: HWND) {
+        // SAFETY: plain system calls. Icon 1 is what build.rs put in the program.
+        unsafe {
+            let Ok(program) = GetModuleHandleW(None) else { return };
+            let side = GetSystemMetrics(SM_CXICON);
+            let icon = LoadImageW(Some(program.into()), PCWSTR(1 as _), IMAGE_ICON, side, side, LR_SHARED);
+            if let Ok(icon) = icon {
+                SendMessageW(window, WM_SETICON, Some(WPARAM(ICON_BIG as usize)), Some(LPARAM(icon.0 as isize)));
+            }
         }
     }
 

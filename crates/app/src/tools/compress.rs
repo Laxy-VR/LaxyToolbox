@@ -1,8 +1,8 @@
-use super::{Cx, Page, crop, join, track, trim};
+use super::{Cx, Page, crop, gif, join, percent, track, trim};
 use crate::app::Action;
 use crate::theme::{Icon, Palette, mono, sans};
 use crate::widgets::{
-    self, Weight, check, field, fold, heading, menu, menu_of, row, segmented, slider_style,
+    self, Weight, amount, check, field, fold, heading, menu, menu_of, row, segmented, slider_style,
 };
 use eframe::egui::*;
 use laxy_core::media::Kind;
@@ -83,6 +83,10 @@ fn settings(ui: &mut Ui, cx: &mut Cx) {
          a normal level. Remove audio strips the sound entirely.",
     );
 
+    let heard = encodes && cx.s.audio != AudioMode::Remove;
+    let tip = "For a clip that is too quiet or too loud. Twice as much is 200%. Test 5 seconds lets you hear it.";
+    amount(ui, "Volume", &mut cx.s.volume, 0.0..=4.0, 1.0, percent, heard, tip);
+
     let sample = !cx.sampling && cx.job.is_some() && encodes;
     let button = |ui: &mut Ui| widgets::button(ui, None, "Test 5 seconds", Weight::Normal);
     let tip = "Encodes 5 seconds from the middle of the selected video at this quality and opens it.";
@@ -101,6 +105,11 @@ fn settings(ui: &mut Ui, cx: &mut Cx) {
         "Trim without re-encoding: instant and lossless, but cut points snap to keyframes, so it \
          may start a second or two early.",
     );
+
+    if cx.job.is_some() || *cx.same_cut {
+        heading(ui, "on the picture");
+        ui.add_enabled_ui(encodes, |ui| gif::layers(ui, cx));
+    }
 
     fold(ui, "advanced", &mut cx.s.advanced);
     if cx.s.advanced {

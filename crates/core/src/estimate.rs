@@ -4,6 +4,7 @@
 use crate::gifenc;
 use crate::media::Info;
 use crate::options::*;
+use crate::plan::CropBox;
 use crate::settings::{Cut, Settings, Trim};
 
 const MB: f64 = 1024.0 * 1024.0;
@@ -50,6 +51,9 @@ pub fn seam(seconds: f64) -> f64 {
 
 /// Frames per second of a loop. Something that already is one keeps its own.
 pub fn loop_fps(info: &Info, s: &Settings) -> u32 {
+    if s.tool == Tool::Images {
+        return 1;
+    }
     // A GIF can't go faster than 50.
     let own = info.is_loop().then(|| info.fps.round().clamp(1.0, 50.0) as u32);
     s.fps.rate().or(own).unwrap_or(15)
@@ -86,13 +90,29 @@ pub fn blend(lengths: &[f64], s: &Settings) -> f64 {
 }
 
 /// The size of a loop, from a picture of this size.
-pub fn gif_output_dims(width: u32, height: u32, s: &Settings) -> (u32, u32) {
-    let sideways = matches!(s.gif_style.rotate, Rotate::Left | Rotate::Right);
-    let (width, height) = if sideways { (height, width) } else { (width, height) };
+pub fn gif_output_dims(shape: (u32, u32), s: &Settings) -> (u32, u32) {
+    resized(turned(shape, s.gif_style.rotate), s.gif_custom(), s.gif_size.max_height())
+}
+
+/// The same for a picture.
+pub fn image_output_dims(shape: (u32, u32), s: &Settings) -> (u32, u32) {
+    let (width, height) = turned(shape, s.img_rotate);
+    let custom = s.img_resize.factor().map_or(s.img_custom(), |factor| {
+        let side = |side: u32| Some((f64::from(side) * factor).round() as u32);
+        (side(width), side(height))
+    });
+    resized((width, height), custom, s.img_resize.max_height())
+}
+
+pub(crate) fn turned((width, height): (u32, u32), rotate: Rotate) -> (u32, u32) {
+    if matches!(rotate, Rotate::Left | Rotate::Right) { (height, width) } else { (width, height) }
+}
+
+fn resized((width, height): (u32, u32), custom: (Option<u32>, Option<u32>), most: Option<u32>) -> (u32, u32) {
     let scale = |side: u32, to: u32, from: u32| {
         (f64::from(side) * f64::from(to) / f64::from(from)).round_ties_even() as u32
     };
-    match (s.gif_custom(), s.gif_size.max_height()) {
+    match (custom, most) {
         ((Some(w), Some(h)), _) => (w, h),
         ((Some(w), None), _) => (w, if width > 0 { scale(height, w, width) } else { height }),
         ((None, Some(h)), _) => (if height > 0 { scale(width, h, height) } else { width }, h),
@@ -101,15 +121,31 @@ pub fn gif_output_dims(width: u32, height: u32, s: &Settings) -> (u32, u32) {
     }
 }
 
-/// Resolution and frame rate after the chosen downscale.
-pub fn output_shape(info: &Info, s: &Settings) -> (u32, u32, f64) {
-    let (mut w, mut h) = (info.width, info.height);
-    if let Some(target) = s.resolution.height().filter(|_| h > 0) {
-        w = (f64::from(w) * f64::from(target) / f64::from(h)).round_ties_even() as u32;
-        h = target;
+/// Size and frame rate of a video after everything that changes them. `crop` is
+/// the box that was drawn on it, which wins over the one in the menu.
+pub fn output_shape(info: &Info, crop: Option<CropBox>, s: &Settings) -> (u32, u32, f64) {
+    let (mut w, mut h) = info.shape(crop);
+    match s.crop {
+        _ if crop.is_some() => {}
+        Crop::Vertical => w = w.min(h * 9 / 16 / 2 * 2),
+        Crop::Square => (w, h) = (w.min(h), w.min(h)),
+        // Bars are nearly free to encode, so removing them changes little.
+        Crop::Off | Crop::BlackBars => {}
+    }
+    (w, h) = turned((w, h), s.rotate);
+    let even = |side: f64| (side / 2.0).round() as u32 * 2;
+    let (mut wide, mut high) = (f64::from(w), f64::from(h));
+    if let Some(to) = s.resolution.height().map(f64::from).filter(|to| *to < high) {
+        (wide, high) = (wide * to / high, to);
     }
     let source = if info.fps > 0.0 { info.fps } else { 30.0 };
-    (w, h, s.fps.rate().map_or(source, f64::from))
+    (even(wide), even(high), s.fps.rate().map_or(source, f64::from))
+}
+
+/// Whether this resolution makes the picture smaller. None makes it larger.
+pub fn shrinks(info: &Info, crop: Option<CropBox>, s: &Settings, to: Resolution) -> bool {
+    let (_, full, _) = output_shape(info, crop, &Settings { resolution: Resolution::Keep, ..s.clone() });
+    to.height().is_some_and(|h| h < full)
 }
 
 /// Bitrate that still looks transparent. x265 needs about 0.045 bits per pixel
@@ -146,16 +182,16 @@ pub fn kbps_for_target(duration: f64, target_mb: f64, audio_kbps: f64, safety: f
 /// The resolution for a size limit that leaves `kbps`: the largest that still
 /// gets enough of it. A sharp 720p looks better than a 1080p full of blocks.
 /// Only when none was picked by hand.
-pub fn fitting_resolution(info: &Info, s: &Settings, kbps: f64) -> Resolution {
+pub fn fitting_resolution(info: &Info, crop: Option<CropBox>, s: &Settings, kbps: f64) -> Resolution {
     if !s.shrink_to_fit || s.resolution != Resolution::Keep {
         return s.resolution;
     }
     let enough = |resolution: Resolution| {
-        let (w, h, fps) = output_shape(info, &Settings { resolution, ..s.clone() });
+        let (w, h, fps) = output_shape(info, crop, &Settings { resolution, ..s.clone() });
         kbps >= ENOUGH * transparent_kbps(w, h, fps, 23, s.codec)
     };
     let lower = Resolution::ALL.iter().copied();
-    let mut lower = lower.filter(|r| r.height().is_none_or(|h| h < info.height)).peekable();
+    let mut lower = lower.filter(|r| *r == Resolution::Keep || shrinks(info, crop, s, *r)).peekable();
     let mut best = Resolution::Keep;
     while let Some(next) = lower.next() {
         best = next;
@@ -193,7 +229,7 @@ pub fn audio_kbps(mode: AudioMode) -> Option<u32> {
 }
 
 /// Rough output size in bytes, or None when there is no honest prediction.
-pub fn output_bytes(info: &Info, s: &Settings, cut: &Cut) -> Option<f64> {
+pub fn output_bytes(info: &Info, crop: Option<CropBox>, s: &Settings, cut: &Cut) -> Option<f64> {
     let duration = kept_seconds(info.duration, &cut.parts().ok()?);
     match s.tool {
         Tool::Images | Tool::Download => None,
@@ -202,15 +238,15 @@ pub fn output_bytes(info: &Info, s: &Settings, cut: &Cut) -> Option<f64> {
             (s.aud_format.is_lossy() && seconds > 0.0)
                 .then(|| f64::from(s.aud_quality.kbps()) * 1000.0 * seconds / 8.0)
         }
-        Tool::Gif => gif_bytes(info, s, cut),
-        Tool::Compress => video_bytes(info, s, duration),
+        Tool::Gif => gif_bytes(info, crop, s, cut),
+        Tool::Compress => video_bytes(info, crop, s, duration),
     }
 }
 
-fn gif_bytes(info: &Info, s: &Settings, cut: &Cut) -> Option<f64> {
+fn gif_bytes(info: &Info, crop: Option<CropBox>, s: &Settings, cut: &Cut) -> Option<f64> {
     /// Rough bytes per pixel per frame of the best GIF.
     const GIF_BPP: f64 = 0.25;
-    let (w, h) = gif_output_dims(info.width, info.height, s);
+    let (w, h) = gif_output_dims(info.shape(crop), s);
     let length = loop_length(info, s, cut).ok()?;
     if w == 0 || h == 0 || length <= 0.0 {
         return None;
@@ -229,7 +265,7 @@ fn gif_bytes(info: &Info, s: &Settings, cut: &Cut) -> Option<f64> {
     Some(s.gif_max.kilobytes().map_or(bytes, |limit| bytes.min(limit as f64 * 1024.0)))
 }
 
-fn video_bytes(info: &Info, s: &Settings, duration: f64) -> Option<f64> {
+fn video_bytes(info: &Info, crop: Option<CropBox>, s: &Settings, duration: f64) -> Option<f64> {
     if duration <= 0.0 {
         return None;
     }
@@ -238,15 +274,7 @@ fn video_bytes(info: &Info, s: &Settings, duration: f64) -> Option<f64> {
         return Some(info.size? as f64 * duration / info.duration);
     }
     let seconds = duration / s.speed.factor();
-    let (mut w, mut h, fps) = output_shape(info, s);
-    match s.crop {
-        Crop::Vertical => {
-            w = w.min((f64::from(h) * 9.0 / 16.0).round_ties_even() as u32);
-        }
-        Crop::Square => (w, h) = (w.min(h), w.min(h)),
-        // Bars are nearly free to encode, so removing them changes little.
-        Crop::Off | Crop::BlackBars => {}
-    }
+    let (w, h, fps) = output_shape(info, crop, s);
     let limit = s.size_mb().map(|mb| mb * MB * 0.95);
     if s.goal == Goal::Split
         && let Some((limit, mb)) = limit.zip(s.size_mb())
@@ -307,7 +335,7 @@ mod tests {
         let quality = Settings::default();
         let roomy = Settings { goal: Goal::Target, ..Default::default() };
         let tight = Settings { goal: Goal::Target, size: "1".into(), ..Default::default() };
-        let bytes = |s: &Settings| output_bytes(&clip(), s, &Cut::default()).unwrap();
+        let bytes = |s: &Settings| output_bytes(&clip(), None, s, &Cut::default()).unwrap();
         assert_eq!(bytes(&quality), bytes(&roomy));
         assert!((bytes(&tight) - 0.95 * MB).abs() < 1.0);
     }
@@ -322,7 +350,7 @@ mod tests {
         ] {
             let info = Info { width: 1920, height, fps, duration: 8.0, bit_rate: Some(source * 1000), ..Default::default() };
             let s = Settings { crf, audio: AudioMode::Remove, ..Default::default() };
-            let off = output_bytes(&info, &s, &Cut::default()).unwrap() / 1000.0 / real;
+            let off = output_bytes(&info, None, &s, &Cut::default()).unwrap() / 1000.0 / real;
             assert!((0.6..1.65).contains(&off), "{height}p {source} kbps, CRF {crf}: {off:.2} times the real size");
         }
     }
@@ -332,6 +360,24 @@ mod tests {
         assert_eq!(trimmed_duration(10.0, Some((2.0, Some(50.0)))), 8.0);
         assert_eq!(trimmed_duration(10.0, Some((3.0, None))), 7.0);
         assert!((trimmed_duration(10.0, Some((99.0, None))) - 0.1).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_crop_counts_and_nothing_is_blown_up() {
+        let crop = Some(CropBox { w: 600, h: 500, x: 0, y: 0, turn: 0.0 });
+        let at = |resolution| Settings { resolution, ..Default::default() };
+        assert_eq!(output_shape(&clip(), None, &at(Resolution::P720)), (1280, 720, 30.0));
+        assert_eq!(output_shape(&clip(), crop, &at(Resolution::P720)), (600, 500, 30.0));
+        assert_eq!(output_shape(&clip(), crop, &at(Resolution::P480)), (576, 480, 30.0));
+        let turned = Settings { rotate: Rotate::Left, crop: Crop::Square, ..at(Resolution::P720) };
+        assert_eq!(output_shape(&clip(), None, &turned), (720, 720, 30.0));
+        assert_eq!(fitting_resolution(&clip(), crop, &at(Resolution::Keep), 60.0), Resolution::P480);
+        assert_eq!(fitting_resolution(&clip(), crop, &at(Resolution::Keep), 5000.0), Resolution::Keep);
+        for tool in [Tool::Compress, Tool::Gif] {
+            let s = Settings { tool, ..Default::default() };
+            let bytes = |crop| output_bytes(&clip(), crop, &s, &Cut::default()).unwrap();
+            assert!(bytes(crop) < bytes(None) * 0.7, "{tool:?}");
+        }
     }
 
     #[test]

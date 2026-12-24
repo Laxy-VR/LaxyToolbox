@@ -2,7 +2,9 @@
 
 use crate::gif::{self, Backdrop};
 use crate::media::{Movie, movie};
-use crate::plan::{Attempt, Source, plan};
+use crate::mix::Recipe;
+use crate::options::Tool;
+use crate::plan::{Attempt, Plan, Source, plan, still};
 use crate::run::{Failure, stage};
 use crate::settings::Settings;
 use crate::tools::Scratch;
@@ -25,13 +27,16 @@ fn size_of(path: &Path) -> u64 {
     path.metadata().map_or(0, |m| m.len())
 }
 
-/// The pictures of a loop without its layers, for a window that draws those.
+/// The pictures of a loop without its layers, for a window that draws those. Of a
+/// video it is the first frame, with the layers that `src` has.
 pub fn backdrop(src: &Source, s: &Settings, cancel: &AtomicBool) -> Result<(Movie, Backdrop), Failure> {
     let scratch = Scratch::new(&std::env::temp_dir()).map_err(|e| e.to_string())?;
     let file = scratch.0.join("backdrop.mkv");
-    let (step, about) = gif::backdrop(src, s, &file, &scratch.0)?;
+    let film = s.tool == Tool::Compress;
+    let (step, about) = if film { still(src, s, &file, &scratch.0)? } else { gif::backdrop(src, s, &file, &scratch.0)? };
     stage(&step, cancel, |_, _| {})?;
-    let pictures = movie(&file, f64::from(about.fps), about.seconds + about.pause);
+    let seconds = if film { 1.0 } else { about.seconds + about.pause };
+    let pictures = movie(&file, f64::from(about.fps), seconds);
     Ok((pictures.ok_or_else(|| "This loop could not be played.".to_owned())?, about))
 }
 
@@ -42,7 +47,27 @@ pub fn convert(
     s: &Settings,
     outputs: &[PathBuf],
     cancel: &AtomicBool,
+    progress: impl FnMut(f64, Option<f64>),
+) -> Result<Done, Failure> {
+    make(outputs, cancel, progress, |staged, scratch| plan(src, s, staged, scratch))
+}
+
+/// The same for the project of the audio editor.
+pub fn export(
+    recipe: &Recipe,
+    s: &Settings,
+    output: &Path,
+    cancel: &AtomicBool,
+    progress: impl FnMut(f64, Option<f64>),
+) -> Result<Done, Failure> {
+    make(&[output.to_owned()], cancel, progress, |staged, scratch| recipe.plan(s, &staged[0], scratch))
+}
+
+fn make(
+    outputs: &[PathBuf],
+    cancel: &AtomicBool,
     mut progress: impl FnMut(f64, Option<f64>),
+    plan: impl FnOnce(&[PathBuf], &Path) -> Result<Plan, String>,
 ) -> Result<Done, Failure> {
     let folder = outputs.first().and_then(|o| o.parent()).unwrap_or(Path::new("."));
     // Next to where the files go: moving them there is then only a rename.
@@ -51,7 +76,7 @@ pub fn convert(
     let logs = Scratch::new(&std::env::temp_dir()).map_err(|e| e.to_string())?;
     let staged: Vec<_> =
         outputs.iter().map(|o| staging.0.join(o.file_name().unwrap_or_default())).collect();
-    let plan = plan(src, s, &staged, &logs.0)?;
+    let plan = plan(&staged, &logs.0)?;
     let limit = plan.max_bytes.unwrap_or(u64::MAX);
     // The heaviest attempt that can still fit, going by how far off the last was.
     let mut worth_trying = f64::INFINITY;

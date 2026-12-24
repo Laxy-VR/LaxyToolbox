@@ -1,7 +1,8 @@
 //! The window: tools on the left, the queue in the middle, settings on the
 //! right, and what happens next along the bottom.
 
-use crate::app::{Answer, App, Ask, CropEdit, Job, Status, View, crop_box, row_id};
+use crate::app::{Answer, App, Ask, CropEdit, Job, Status, View, crop_box, dragged, on_picture, row_id};
+use crate::loops::{Placed, turned_image};
 use crate::theme::{Icon, Palette, medium, mono, sans};
 use crate::tools::{self, Cx, fit_image, fitted};
 use crate::widgets::{self, Weight, button, heading, icon_button, icon_button_at};
@@ -27,6 +28,7 @@ enum RowAct {
     Open,
     Reveal,
     Copy,
+    CopyPicture,
     Unpark,
     Crop,
 }
@@ -60,6 +62,9 @@ impl App {
         let p = Palette::of(&ctx);
         let flat = |fill| Frame::new().fill(fill);
         let roomy = ui.available_width() >= ROOMY;
+        if !self.is_mixing() || self.view == View::Settings {
+            self.mixer.pause();
+        }
 
         let (width, margin) = if roomy { (206.0, 12) } else { (60.0, 9) };
         Panel::left("tools").exact_size(width).resizable(false).show_separator_line(false)
@@ -83,7 +88,7 @@ impl App {
                 .resizable(true)
                 .show_separator_line(false)
                 .frame(flat(p.surface).inner_margin(Margin { left: 18, right: 6, top: 14, bottom: 0 }))
-                .show(ui, |ui| self.inspector(ui));
+                .show(ui, |ui| if self.is_mixing() { self.mixer_panel(ui) } else { self.inspector(ui) });
             let width = panel.response.rect.width();
             // A small window makes it narrower for now, which isn't a choice.
             if width < most {
@@ -92,6 +97,11 @@ impl App {
             CentralPanel::no_frame().frame(flat(p.ground)).show(ui, |ui| {
                 if self.crop.is_some() {
                     Frame::new().inner_margin(20).show(ui, |ui| self.crop_editor(ui));
+                    return;
+                }
+                if self.is_mixing() {
+                    self.mixer_header(ui);
+                    self.mixer_editor(ui);
                     return;
                 }
                 self.header(ui);
@@ -207,6 +217,9 @@ impl App {
                     if icon_button(ui, Icon::Stage, tip).clicked() {
                         self.config.prefs.preview = !shown;
                     }
+                    if self.settings.tool == Tool::Audio && button(ui, Some(Icon::Wave), "Editor", Weight::Normal).clicked() {
+                        self.open_mixer();
+                    }
                     if button(ui, Some(Icon::Folder), "Add folder", Weight::Normal).clicked() {
                         self.pick(Pick::Folder);
                     }
@@ -286,6 +299,11 @@ impl App {
                 }
             }
             RowAct::Copy => self.copy(ui.ctx(), &files),
+            RowAct::CopyPicture => {
+                if let Some(file) = files.first() {
+                    work::copy_picture(self.mail.clone(), file.clone());
+                }
+            }
             RowAct::Unpark => {
                 if let Some(link) = self.jobs.iter_mut().find(|j| j.id == id).and_then(|j| j.link.as_mut()) {
                     link.parked = false;
@@ -370,6 +388,13 @@ impl App {
                 act = Some(RowAct::Reveal);
             }
             buttons = 3.0;
+            if job.kind == Kind::Image && matches!(job.results(), [one] if Kind::of(one) == Some(Kind::Image)) {
+                let tip = "Copy the picture itself, to paste it in a chat or a document";
+                if icon_button_at(ui, place(3.0), id.with("copy picture"), Icon::Image, tip).clicked() {
+                    act = Some(RowAct::CopyPicture);
+                }
+                buttons = 4.0;
+            }
         }
 
         // Right side: what it weighs and what it will weigh.
@@ -420,7 +445,7 @@ impl App {
                 say(28.0, &human_size(source), mono(12.5), p.ink)
             }
             Status::Ready if !used => say(38.0, "skipped by this tool", sans(12.5), p.ink_3),
-            Status::Ready => match self.estimate(job) {
+            Status::Ready => match self.estimate(job).filter(|_| self.uses(job)) {
                 Some(to) => sizes(source, to, "~"),
                 None => say(38.0, &human_size(source), mono(12.5), p.ink_2),
             },
@@ -526,10 +551,11 @@ impl App {
         // During a batch it is only gone for a while.
         let (playing, staged) = (self.is_staged(), self.config.prefs.preview);
         let advice = selected.and_then(|job| {
-            Some(note(&job.name, job.kind, job.info.as_ref()?, &self.settings, self.cut_of(job)))
+            Some(note(&job.name, job.kind, job.info.as_ref()?, job.crop, &self.settings, self.cut_of(job)))
         });
         // The editor shows the real thing, so there it has nothing to add.
-        if let Some(advice) = advice.filter(|a| !a.is_empty() && !self.is_editing()) {
+        let film = self.settings.tool == Tool::Compress;
+        if let Some(advice) = advice.filter(|a| !a.is_empty() && (film || !self.is_editing())) {
             Panel::bottom("advice").resizable(false).show_separator_line(false)
                 .frame(Frame::new().inner_margin(Margin { left: 0, right: 18, top: 10, bottom: 14 }))
                 .show(ui, |ui| {
@@ -550,8 +576,8 @@ impl App {
             None => self.settings.cut.clone(),
         };
         // Joined files share what is on them, whatever each of them keeps.
-        let mut canvas = self.canvas().unwrap_or(&cut.canvas).clone();
-        let joins = self.joins();
+        let mut canvas = self.canvas().unwrap_or(cut.on(self.settings.tool)).clone();
+        let one_loop = self.is_one_loop();
         let was_shared = self.same_cut;
         let before = (self.settings.crf, self.settings.audio);
         let mut action = None;
@@ -592,10 +618,10 @@ impl App {
                 (page.settings)(ui, &mut cx);
             });
         });
-        if joins && !self.same_cut {
+        if one_loop && !self.same_cut {
             self.settings.cut.canvas = canvas;
         } else {
-            cut.canvas = canvas;
+            *cut.on_mut(self.settings.tool) = canvas;
         }
         if self.same_cut {
             self.settings.cut = cut;
@@ -675,7 +701,7 @@ impl App {
         let page = self.page();
         let bounds = ui.max_rect().expand2(vec2(20.0, 0.0));
         ui.painter().hline(bounds.x_range(), bounds.top(), Stroke::new(1.0, p.line));
-        let usable = self.jobs.iter().filter(|j| self.uses(j)).count();
+        let usable = self.used().count();
         let download = self.settings.tool == Tool::Download;
         if let Some(batch) = &self.batch {
             let bar = Rect::from_min_size(bounds.min, vec2(bounds.width() * batch.overall() as f32, 2.0));
@@ -686,6 +712,11 @@ impl App {
             if self.batch.is_some() && !download {
                 if button(ui, None, "Cancel", Weight::Normal).clicked() {
                     self.cancel();
+                }
+            } else if self.view == View::Tool && self.is_mixing() {
+                let ready = self.mixer.project.seconds() > 0.0;
+                if ui.add_enabled_ui(ready, |ui| button(ui, None, "Export the mix", Weight::Primary)).inner.clicked() {
+                    self.export_mix(ui.ctx());
                 }
             } else if self.view == View::Tool && self.crop.is_none() {
                 let ready = if download { !self.url.trim().is_empty() } else { usable > 0 };
@@ -704,7 +735,7 @@ impl App {
     /// What pressing the button will do, or how far along it is.
     fn summary(&self, ui: &mut Ui, usable: usize) {
         let p = Palette::of(ui.ctx());
-        let mut total: u64 = self.jobs.iter().filter_map(|j| self.estimate(j)).sum();
+        let mut total: u64 = self.used().filter_map(|j| self.estimate(j)).sum();
         let mut files = if usable == 1 { "1 file".to_owned() } else { format!("{usable} files") };
         if self.joins() {
             files += " into one";
@@ -721,6 +752,8 @@ impl App {
             message.to_owned()
         } else if let Some(batch) = &self.batch {
             batch.line()
+        } else if self.is_mixing() {
+            self.mixer_summary()
         } else if total > 0 {
             format!("{files}  ·  ~{} after", human_size(total))
         } else if usable > 0 {
@@ -741,6 +774,8 @@ impl App {
         let label = ui.label(RichText::new("Save to").color(p.ink_2)).id;
         let hint = if self.settings.tool == Tool::Download {
             "Your Downloads folder"
+        } else if self.is_mixing() {
+            "Next to the first file"
         } else {
             "Next to each original"
         };
@@ -779,14 +814,25 @@ impl App {
         });
         ui.add_space(8.0);
         let space = ui.available_rect_before_wrap();
-        let space = Rect::from_min_max(space.min, space.max - vec2(0.0, 56.0));
+        let space = Rect::from_min_max(space.min, space.max - vec2(0.0, 100.0));
         let picture = fitted(space, size);
         ui.allocate_rect(space, Sense::hover());
         ui.painter().rect_filled(picture, 0.0, p.surface);
         if let Some(texture) = self.previews.frame(Slot::Crop, &path, tiles, start) {
-            fit_image(ui.painter(), picture, &texture, 0.0);
+            let turn = emath::Rot2::from_angle(edit.turn.to_radians() as f32);
+            let turned = Placed { pin: picture.center(), area: picture, turn };
+            turned_image(&ui.painter().with_clip_rect(picture), texture.id(), &turned, Color32::WHITE);
         }
+        // Only straightening keeps as much as it can.
+        let usual = if edit.turn == 0.0 { [0.1, 0.9] } else { [0.0, 1.0] };
+        let usual = Rect::from_min_max(Pos2::ZERO + Vec2::splat(usual[0]), Pos2::ZERO + Vec2::splat(usual[1]));
+        let before = on_picture(edit.drawn.unwrap_or(usual), size, edit.turn);
+        edit.area = before;
         drag_box(ui, picture, &mut edit);
+        if edit.area != before {
+            edit.area = dragged(before, edit.area, size, edit.turn);
+            edit.drawn = Some(edit.area);
+        }
 
         let area = Rect::from_two_pos(edit.area.min, edit.area.max);
         let now = crop_box(area, size.x as u32, size.y as u32);
@@ -803,8 +849,18 @@ impl App {
         });
         if px != [now.w, now.h, now.x, now.y] {
             let [w, h, x, y] = px.map(|v| v as f32);
-            edit.area = Rect::from_min_size(pos2(x, y), vec2(w, h));
-            edit.area = Rect::from_min_max((edit.area.min.to_vec2() / size).to_pos2(), (edit.area.max.to_vec2() / size).to_pos2());
+            edit.drawn = Some(Rect::from_min_size((vec2(x, y) / size).to_pos2(), vec2(w, h) / size));
+        }
+        let tip = "Turns the picture under the box, to get a horizon level.";
+        let degrees = |turn: f64| format!("{turn:.1}°");
+        let slider = widgets::amount(ui, "Straighten", &mut edit.turn, -45.0..=45.0, 0.0, degrees, true, tip);
+        if slider.is_pointer_button_down_on() {
+            let line = Stroke::new(1.0, p.ink.gamma_multiply(0.3));
+            for part in 1..8 {
+                let at = picture.min + picture.size() * (part as f32 / 8.0);
+                ui.painter().hline(picture.x_range(), at.y, line);
+                ui.painter().vline(at.x, picture.y_range(), line);
+            }
         }
         if ui.input(|i| i.key_pressed(Key::Escape)) {
             done = Some(false);
@@ -827,11 +883,15 @@ impl App {
                 let title = if taken.len() == 1 { "This file already exists" } else { "These files already exist" };
                 (title.to_owned(), names, "Replace")
             }
-            Ask::Quit => (
-                "Still converting".into(),
-                "Closing now stops it. Files that are finished stay.".into(),
-                "Stop and close",
-            ),
+            Ask::Quit => {
+                let lost = if self.mixer.is_empty() { "" } else { " All your progress in the audio editor will be lost." };
+                if self.batch.is_some() {
+                    let text = format!("Closing now stops it. Files that are finished stay.{lost}");
+                    ("Still converting".into(), text, "Stop and close")
+                } else {
+                    ("Are you sure you want to close the app?".into(), lost.trim().into(), "Close")
+                }
+            }
             Ask::Reset => (
                 "Reset everything?".into(),
                 "Every setting goes back to how it was on the first day. Your presets stay.".into(),
@@ -890,7 +950,7 @@ impl App {
             ui.scope(|ui| widgets::segmented(ui, "name taken", &mut prefs.taken, true)).response
         })
         .on_hover_text("When there already is a file with the name of a new one.");
-        let tip = "Off: quality and audio stay how you left them, also after a restart.";
+        let tip = "Off: quality and audio only change when you change them.";
         widgets::check(ui, &mut prefs.suit, "Set quality and audio to suit the first video", true, tip);
 
         ui.add_space(8.0);

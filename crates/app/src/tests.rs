@@ -4,7 +4,7 @@
 //! screen, to look at after a change to the interface.
 
 use crate::app::{App, Status};
-use eframe::egui::{Event, HoveredFile, Key, Modifiers, Pos2, pos2, vec2};
+use eframe::egui::{Event, HoveredFile, Key, Modifiers, Pos2, ViewportEvent, ViewportId, pos2, vec2};
 use egui_kittest::{Harness, kittest::{NodeT, Queryable}};
 use egui_system_font_provider::SystemFontProvider;
 use laxy_core::layers::{What, Words};
@@ -374,6 +374,12 @@ fn the_preview_compares_and_trims() {
     let size = harness.state().made_size().unwrap();
     harness.state_mut().settings.img_resize = laxy_core::options::ImgResize::X05;
     wait(&mut harness, "smaller", |app| app.made_size().is_some_and(|now| now < size));
+    // What is wrong with older settings can come in late, and is no news then.
+    harness.state_mut().settings.img_grade.lut = Some("gone.cube".into());
+    harness.run_steps(1);
+    wait(&mut harness, "started", |app| app.stage.cancel().is_some());
+    harness.state_mut().settings.img_grade.lut = None;
+    wait(&mut harness, "the picture again", current);
     assert_eq!(std::fs::read_dir(&dir.0).unwrap().count(), 2, "nothing is left behind");
 
     // On a GIF, a photo goes on it and a video goes to the queue.
@@ -381,6 +387,158 @@ fn the_preview_compares_and_trims() {
     harness.run_steps(3);
     let app = harness.state();
     assert!(app.takes_pictures(&["b.png".into()]) && !app.takes_pictures(&["b.png".into(), "b.mp4".into()]));
+}
+
+/// Text on a photo, next to the original, and a slanted horizon.
+#[test]
+fn a_photo_is_edited_and_straightened() {
+    let dir = Scratch::new(&std::env::temp_dir()).unwrap();
+    if clip(&dir.0, "a.mp4").is_none() {
+        return;
+    }
+    std::fs::remove_file(dir.0.join("a.mp4")).unwrap();
+    let photo = |name: &str| {
+        let path = dir.0.join(name);
+        image::RgbImage::from_fn(300, 200, |x, y| image::Rgb([x as u8, y as u8, 90])).save(&path).unwrap();
+        path
+    };
+    let mut harness = open(vec![photo("a.png"), photo("b.png")], (1240.0, 1300.0));
+    wait(&mut harness, "read", |app| app.jobs.iter().all(|job| job.info.is_some()));
+    harness.get_by_label("images").click();
+    let id = harness.state().jobs[0].id;
+    harness.state_mut().selected = Some(id);
+    wait(&mut harness, "compared", |app| app.stage.is_current());
+    let bare = harness.state().made_size().unwrap();
+
+    harness.get_by_label("Text").click();
+    harness.run_steps(3);
+    harness.event(Event::Text("hello".into()));
+    harness.run_steps(3);
+    assert!(harness.state().is_editing());
+    wait(&mut harness, "made with the text", |app| app.made_size().is_some_and(|now| now != bare));
+    let picture = harness.state().looping.as_ref().unwrap().area.unwrap();
+    let spot = |x: f32, y: f32| picture.min + vec2(x, y) * picture.size();
+    drag(&mut harness, spot(0.5, 0.12), spot(0.3, 0.7));
+    let layer = harness.state().jobs[0].cut.canvas.layers[0].clone();
+    assert!((layer.x - 0.3).abs() < 0.01 && (layer.y - 0.7).abs() < 0.01, "{} {}", layer.x, layer.y);
+    assert!(harness.state().jobs[1].cut.canvas.layers.is_empty(), "the other photo has its own");
+    assert_eq!(harness.state().config.prefs.panel, Some(430.0), "nothing pushed the settings wider");
+
+    harness.get_by_label("Compare").click();
+    harness.run_steps(3);
+    assert!(!harness.state().is_editing());
+    wait(&mut harness, "compared with the text", |app| app.stage.is_current());
+    harness.get_by_label("Edit").click();
+    harness.run_steps(3);
+    assert!(harness.state().is_editing());
+
+    harness.get_by_label("Crop or straighten").click();
+    harness.run_steps(3);
+    harness.state_mut().crop.as_mut().unwrap().turn = 5.0;
+    harness.run_steps(3);
+    harness.get_by_label("Use this crop").click();
+    harness.run_steps(3);
+    let crop = harness.state().jobs[0].crop.unwrap();
+    assert!(crop.turn == 5.0 && (230..290).contains(&crop.w) && (150..190).contains(&crop.h), "{crop:?}");
+    let shape = |app: &App| app.looping.as_ref().and_then(|view| view.size()).is_some();
+    wait(&mut harness, "made again", shape);
+    assert_eq!(std::fs::read_dir(&dir.0).unwrap().count(), 2, "nothing is left behind");
+    harness.get_by_label("Convert images").click();
+    wait(&mut harness, "converted", |app| app.batch.is_none() && app.jobs.iter().all(|job| matches!(job.status, Status::Done { .. })));
+    let made = laxy_core::media::probe(&dir.0.join("a.webp")).unwrap();
+    assert_eq!((made.width, made.height), (crop.w, crop.h));
+}
+
+/// Takes over the clipboard, so only by hand, best on a screen of its own:
+/// `cargo test a_picture_is_copied -- --ignored`.
+#[test]
+#[ignore]
+fn a_picture_is_copied() {
+    let dir = Scratch::new(&std::env::temp_dir()).unwrap();
+    let photo = dir.0.join("photo.png");
+    image::RgbaImage::from_fn(300, 200, |x, y| image::Rgba([x as u8, y as u8, 90, if x < 150 { 0 } else { 255 }])).save(&photo).unwrap();
+    let mut harness = open(vec![photo], (1240.0, 900.0));
+    wait(&mut harness, "read", |app| app.jobs.iter().all(|job| job.info.is_some()));
+    harness.get_by_label("images").click();
+    harness.run_steps(3);
+    harness.get_by_label("Convert images").click();
+    wait(&mut harness, "converted", |app| app.batch.is_none() && matches!(app.jobs[0].status, Status::Done { .. }));
+    harness.get_by_label("Copy the picture itself, to paste it in a chat or a document").click();
+    harness.run_steps(3);
+    let start = std::time::Instant::now();
+    let copied = loop {
+        harness.run_steps(1);
+        match arboard::Clipboard::new().unwrap().get_image() {
+            Ok(image) => break image,
+            Err(problem) => assert!(start.elapsed() < Duration::from_secs(10), "{problem}"),
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert_eq!((copied.width, copied.height), (300, 200));
+    let pixel = |x: usize, y: usize| &copied.bytes[(y * 300 + x) * 4..][..4];
+    assert!(pixel(20, 100)[3] == 0 && pixel(200, 100)[3] == 255 && pixel(200, 100)[0].abs_diff(200) < 12, "{:?}", pixel(200, 100));
+}
+
+/// Text on a video, for a part of it, while the bar under it still works.
+#[test]
+fn a_video_is_drawn_on() {
+    let dir = Scratch::new(&std::env::temp_dir()).unwrap();
+    let (Some(a), Some(b)) = (clip(&dir.0, "a.mp4"), clip(&dir.0, "b.mp4")) else { return };
+    let mut harness = open(vec![a, b], (1240.0, 1500.0));
+    wait(&mut harness, "read", |app| app.jobs.iter().all(|job| job.info.is_some()));
+    let id = harness.state().jobs[0].id;
+    harness.state_mut().selected = Some(id);
+    harness.run_steps(3);
+    harness.get_by_label("Text").click();
+    harness.run_steps(3);
+    harness.event(Event::Text("hello".into()));
+    let drawn = |app: &App| app.looping.as_ref().is_some_and(|view| view.frames() == 1);
+    wait(&mut harness, "drawn", drawn);
+    let layer = |harness: &Harness<App>| harness.state().jobs[0].cut.film.layers[0].clone();
+    assert!(matches!(&layer(&harness).what, What::Text(words) if words.text == "hello"));
+    let picture = harness.state().looping.as_ref().unwrap().area.unwrap();
+    let spot = |x: f32, y: f32| picture.min + vec2(x, y) * picture.size();
+    drag(&mut harness, spot(0.5, 0.12), spot(0.3, 0.7));
+    assert!((layer(&harness).x - 0.3).abs() < 0.01 && (layer(&harness).y - 0.7).abs() < 0.01);
+
+    // It goes when that was said, and looking around doesn't let go of it.
+    let area = harness.state().stage.area.unwrap();
+    let bar = |part: f32| pos2(area.left() + 8.0 + (area.width() - 16.0) * part, area.bottom() + 32.0);
+    drag(&mut harness, bar(0.6), bar(0.75));
+    assert!((harness.state().stage.at - 1.5).abs() < 0.06, "{}", harness.state().stage.at);
+    harness.get_by_label("Until here").click();
+    harness.run_steps(3);
+    assert!((layer(&harness).to.unwrap() - 1.5).abs() < 0.06 && layer(&harness).from == 0.0);
+    wait(&mut harness, "drawn again", drawn);
+    harness.key_press(Key::ArrowLeft);
+    harness.run_steps(3);
+    assert!(harness.state().stage.at > 1.4 && layer(&harness).x < 0.3, "the arrows are for the text now");
+
+    harness.get_by_label("Compare").click();
+    harness.run_steps(3);
+    assert!(!harness.state().is_editing());
+    wait(&mut harness, "compared", |app| app.stage.is_current());
+    harness.get_by_label("Edit").click();
+    harness.run_steps(3);
+    assert!(harness.state().is_editing());
+
+    // The GIF tool has a clock of its own, so nothing goes along to it.
+    let app = harness.state();
+    assert!(app.jobs[0].cut.canvas.layers.is_empty() && app.jobs[1].cut.film.layers.is_empty());
+    harness.state_mut().settings.join = true;
+    harness.run_steps(3);
+    assert!(harness.state().is_editing(), "joined videos keep their own");
+    let Some(What::Text(words)) = harness.state_mut().jobs[0].cut.film.layers.first_mut().map(|layer| &mut layer.what) else { panic!() };
+    (words.text, words.color, words.size) = ("████".into(), [255, 0, 255], 0.5);
+    harness.get_by_label("Start compression").click();
+    wait(&mut harness, "converted", |app| app.batch.is_none() && matches!(app.jobs[0].status, Status::Done { .. }));
+    let file = harness.state().jobs[0].results()[0].clone();
+    let pink = |at: f64| {
+        let frame = image::load_from_memory(&laxy_core::media::frame_png(&file, None, at, None).unwrap()).unwrap().into_rgb8();
+        let [r, g, b] = frame.get_pixel((0.29 * 320.0) as u32, (0.7 * 180.0) as u32).0;
+        r > 200 && g < 60 && b > 200
+    };
+    assert!(pink(1.0) && !pink(1.8) && !pink(3.0), "only there, and only in the first of the two");
 }
 
 #[test]
@@ -409,6 +567,134 @@ fn settings_change_the_window_and_go_back() {
     let app = harness.state();
     assert_ne!(app.settings.crf, 33);
     assert_eq!(app.config.presets.len(), 1, "presets stay");
+}
+
+fn sound(folder: &Path, name: &str, wave: &str, seconds: f64) -> Option<PathBuf> {
+    let file = folder.join(name);
+    let mut cmd = tools::command(tools::path("ffmpeg"));
+    cmd.args(["-v", "error", "-f", "lavfi", "-i", &format!("aevalsrc='{wave}':s=48000:d={seconds}")]).arg(&file);
+    cmd.status().is_ok_and(|s| s.success()).then_some(file)
+}
+
+/// Wait until the whole mix is there.
+fn settle_mix(harness: &mut Harness<App>, seconds: f64) {
+    wait(harness, &format!("a mix of {seconds} s"), |app| {
+        app.mixer.sound.as_ref().is_some_and(|sound| sound.has(f64::MAX) && (sound.seconds() - seconds).abs() < 0.2)
+    });
+}
+
+/// The audio editor, by the mouse and the keyboard, up to a file.
+#[test]
+fn clips_are_moved_split_played_and_exported() {
+    let dir = Scratch::new(&std::env::temp_dir()).unwrap();
+    // Skipped without ffmpeg.
+    let Some(voice) = sound(&dir.0, "voice.wav", "0.3*sin(2*PI*300*t)", 20.0) else { return };
+    let boom = sound(&dir.0, "boom.wav", "0.9*exp(-3*t)*sin(2*PI*80*t)", 3.0).unwrap();
+    let mut harness = open(vec![voice, boom], (1240.0, 800.0));
+    wait(&mut harness, "both read", |app| app.jobs.iter().all(|j| j.info.is_some()));
+    harness.get_by_label("audio").click();
+    harness.run();
+    harness.get_by_label("Editor").click();
+    settle_mix(&mut harness, 20.0);
+    harness.run();
+    let boom = |harness: &Harness<App>| harness.query_by_label("boom.wav at 0:00").is_some();
+    assert!(boom(&harness), "the queue came along");
+    // From its own track to the one above, and to the right.
+    let from = harness.get_by_label("boom.wav at 0:00").rect().center();
+    drag(&mut harness, from, from + vec2(420.0, -82.0));
+    assert!(!boom(&harness), "it moved");
+    settle_mix(&mut harness, 20.0);
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::Z);
+    harness.run();
+    assert!(boom(&harness), "one step back is the whole drag");
+    settle_mix(&mut harness, 20.0);
+
+    let clips = |harness: &Harness<App>| harness.query_all_by_label_contains("voice.wav at").count();
+    harness.get_by_label("voice.wav at 0:00").click();
+    harness.state_mut().mixer.at = 8.0;
+    harness.run();
+    harness.key_press(Key::S);
+    harness.run();
+    assert_eq!(clips(&harness), 2, "split where the line is");
+    harness.key_press(Key::Delete);
+    harness.run();
+    assert_eq!(clips(&harness), 1);
+    settle_mix(&mut harness, 8.0);
+
+    harness.get_by_label("Add effect").click();
+    harness.run();
+    harness.get_by_label("Chorus").click();
+    harness.run();
+    assert!(harness.query_by_label("Chorus on").is_some());
+    let wide = harness.state().config.prefs.panel;
+    harness.run_steps(60);
+    assert_eq!(harness.state().config.prefs.panel, wide, "the panel doesn't grow by itself");
+    assert_eq!(wide, Some(430.0));
+
+    // It plays until the end, and stops asking for frames then.
+    harness.key_press(Key::Escape);
+    harness.run_steps(3);
+    harness.state_mut().mixer.at = 7.0;
+    settle_mix(&mut harness, 8.0);
+    harness.get_by_label("Play (Space)").click();
+    harness.run_steps(30);
+    let at = harness.state().mixer.at;
+    assert!(harness.query_by_label("Pause (Space)").is_some() && (7.3..7.7).contains(&at), "{at}");
+    harness.run_steps(60);
+    harness.run();
+    assert!(harness.query_by_label("Play (Space)").is_some() && harness.state().mixer.at == 8.0);
+
+    // Closing the app would lose the tracks, so it asks first.
+    harness.input_mut().viewports.entry(ViewportId::ROOT).or_default().events.push(ViewportEvent::Close);
+    harness.run_steps(1);
+    harness.input_mut().viewports.entry(ViewportId::ROOT).or_default().events.clear();
+    harness.run_steps(3);
+    harness.get_by_label("All your progress in the audio editor will be lost.");
+    if let Some((shots, _)) = shot_folders() {
+        shoot(&mut harness, &shots, "closing");
+    }
+    harness.get_by_label("Cancel").click();
+    harness.run_steps(3);
+    assert!(harness.state().ask.is_none() && !harness.state().mixer.is_empty());
+    harness.get_by_label("Export the mix").click();
+    harness.run_steps(2);
+    // A file that comes in now has nothing to do with that.
+    harness.state_mut().open_tool(Tool::Compress);
+    let ctx = harness.ctx.clone();
+    harness.state_mut().add(&ctx, vec![clip(&dir.0, "later.mp4").unwrap()]);
+    harness.state_mut().open_tool(Tool::Audio);
+    let file = dir.0.join("voice_mix.mp3");
+    wait(&mut harness, "the file", |app| app.batch.is_none() && file.exists());
+    wait(&mut harness, "read", |app| app.jobs.iter().all(|job| job.info.is_some()));
+    assert!(harness.state().jobs.iter().all(|job| matches!(job.status, Status::Ready)));
+    assert!((laxy_core::media::probe(&file).unwrap().duration - 8.0).abs() < 0.1);
+    harness.run_steps(2);
+    harness.get_by_label("Back to the queue").click();
+    harness.run();
+    assert!(harness.query_by_label("Extract audio").is_some());
+}
+
+/// Songs have names that are wider than the panel.
+#[test]
+fn a_long_name_stays_inside_the_panel() {
+    let dir = Scratch::new(&std::env::temp_dir()).unwrap();
+    let name = "Somebody +81 feat. SOMEBODY ELSE - A SONG WITH A NAME (Official MV) [Theme for A LONG SERIES].wav";
+    let Some(song) = sound(&dir.0, name, "0.3*sin(2*PI*300*t)", 5.0) else { return };
+    let mut harness = open(vec![], (1240.0, 800.0));
+    harness.get_by_label("audio").click();
+    harness.run();
+    harness.get_by_label("Editor").click();
+    harness.run();
+    let ctx = harness.ctx.clone();
+    harness.state_mut().add(&ctx, vec![song]);
+    settle_mix(&mut harness, 5.0);
+    harness.run_steps(60);
+    assert_eq!(harness.state().config.prefs.panel, Some(430.0));
+    let button = harness.get_by_label("Add effect").rect();
+    assert!((810.0..840.0).contains(&button.left()), "{button:?}");
+    if let Some((shots, _)) = shot_folders() {
+        shoot(&mut harness, &shots, "mixer_long");
+    }
 }
 
 fn shot_folders() -> Option<(PathBuf, PathBuf)> {
@@ -593,7 +879,7 @@ fn shots_of_a_styled_loop() {
 #[test]
 fn shots_of_colors() {
     let Some((shots, media)) = shot_folders() else { return };
-    let mut tall = open(vec![media.join("holiday photo.jpg")], (1240.0, 1350.0));
+    let mut tall = open(vec![media.join("holiday photo.jpg")], (1240.0, 1650.0));
     wait(&mut tall, "read", |app| app.jobs.iter().all(|job| job.info.is_some()));
     tall.get_by_label("images").click();
     tall.run_steps(3);
@@ -612,6 +898,126 @@ fn shots_of_colors() {
 }
 
 /// The pictures in `docs/`, made with a clip of Big Buck Bunny in MEDIA.
+/// Something that looks like music, a voice and an effect.
+fn studio(folder: &Path) -> Vec<PathBuf> {
+    let voice = "0.7*sin(2*PI*220*t)*pow(sin(PI*mod(t*2.7,1)),2)*(0.4+0.6*sin(floor(t*2.7)*12.9))*lt(mod(t,5.5),4.6)";
+    let song = "(0.3+0.35*gt(t,8))*(sin(2*PI*110*t)*exp(-5*mod(t*2,1))+0.3*(random(0)*2-1))";
+    let boom = "0.95*exp(-1.6*t)*sin(2*PI*60*t)";
+    let files = [("late night.mp3", song, 48.0), ("voice take 2.wav", voice, 26.0), ("boom.wav", boom, 3.0)];
+    files.into_iter().filter_map(|(name, wave, seconds)| sound(folder, name, wave, seconds)).collect()
+}
+
+/// Put the files of `studio` in their places, with effects on the voice.
+fn mix_a_little(harness: &mut Harness<App>) {
+    settle_mix(harness, 48.0);
+    settle(harness);
+    let voice = harness.get_by_label("voice take 2.wav at 0:00").rect();
+    drag(harness, voice.center(), voice.center() + vec2(60.0, 0.0));
+    let boom = harness.get_by_label("boom.wav at 0:00").rect();
+    drag(harness, boom.center(), boom.center() + vec2(240.0, 0.0));
+    settle_mix(harness, 48.0);
+    harness.get_by_label("Track voice take 2").click();
+    harness.state_mut().mixer.at = 14.0;
+    harness.run_steps(5);
+    harness.get_by_label("Presets").click();
+    harness.run_steps(5);
+    harness.get_by_label("Clearer voice").click();
+    settle_mix(harness, 48.0);
+    settle(harness);
+}
+
+#[test]
+fn shots_of_the_mixer() {
+    let Some((shots, _)) = shot_folders() else { return };
+    let dir = Scratch::new(&std::env::temp_dir()).unwrap();
+    let files = studio(&dir.0);
+    for (name, size) in [("mixer", (1440.0, 900.0)), ("mixer_small", (980.0, 620.0))] {
+        let mut harness = open(vec![], size);
+        harness.get_by_label("audio").click();
+        harness.run();
+        harness.get_by_label("Editor").click();
+        settle(&mut harness);
+        shoot(&mut harness, &shots, &format!("{name}_empty"));
+        let ctx = harness.ctx.clone();
+        harness.state_mut().add(&ctx, files.clone());
+        mix_a_little(&mut harness);
+        shoot(&mut harness, &shots, name);
+        harness.get_by_label("Track mix").click();
+        harness.run_steps(5);
+        harness.get_by_label("Play (Space)").click();
+        harness.run_steps(20);
+        shoot(&mut harness, &shots, &format!("{name}_mix"));
+    }
+}
+
+#[test]
+fn shots_of_a_photo() {
+    let Some((shots, media)) = shot_folders() else { return };
+    let photo = media.join("lake at dusk.jpg");
+    if !photo.exists() {
+        return;
+    }
+    for (name, size) in [("photo", (1440.0, 900.0)), ("photo_small", (1024.0, 700.0))] {
+        let mut harness = open(vec![photo.clone()], size);
+        wait(&mut harness, "read", |app| app.jobs.iter().all(|job| job.info.is_some()));
+        harness.get_by_label("images").click();
+        harness.run_steps(3);
+        settle_stage(&mut harness);
+        shoot(&mut harness, &shots, name);
+        let app = harness.state_mut();
+        app.add_layer(What::Picture { path: media.join("smile.png"), width: 0.15 });
+        app.add_layer(What::Text(Words { text: "greetings from the lake".into(), ..Default::default() }));
+        app.settings.img_denoise = 0.5;
+        app.settings.img_corners = 0.2;
+        app.settings.img_border = 0.3;
+        harness.run_steps(3);
+        wait(&mut harness, "made", |app| app.made_size().is_some());
+        harness.run_steps(3);
+        shoot(&mut harness, &shots, &format!("{name}_edited"));
+        harness.get_by_label("Compare").click();
+        harness.run_steps(3);
+        settle_stage(&mut harness);
+        shoot(&mut harness, &shots, &format!("{name}_compared"));
+        let id = harness.state().jobs[0].id;
+        harness.state_mut().edit_crop(id);
+        harness.state_mut().crop.as_mut().unwrap().turn = -4.0;
+        for _ in 0..20 {
+            std::thread::sleep(Duration::from_millis(50));
+            harness.run_steps(1);
+        }
+        shoot(&mut harness, &shots, &format!("{name}_crop"));
+    }
+}
+
+#[test]
+fn shots_of_a_video() {
+    let Some((shots, media)) = shot_folders() else { return };
+    let film = media.join("Big Buck Bunny.mp4");
+    if !film.exists() {
+        return;
+    }
+    for (name, size) in [("video", (1440.0, 1380.0)), ("video_small", (1024.0, 700.0))] {
+        let mut harness = open(vec![film.clone()], size);
+        wait(&mut harness, "read", |app| app.jobs.iter().all(|job| job.info.is_some()));
+        settle_stage(&mut harness);
+        let app = harness.state_mut();
+        let face = What::Cover { how: Cover::Pixels, width: 0.2, height: 0.3, strength: 0.4, color: [0; 3] };
+        app.add_layer(face);
+        app.add_layer(What::Text(Words { text: "laxy.nl".into(), size: 0.1, ..Default::default() }));
+        let layers = &mut app.jobs[0].cut.film.layers;
+        (layers[0].x, layers[0].y) = (0.45, 0.3);
+        (layers[1].x, layers[1].y, layers[1].from, layers[1].to) = (0.86, 0.9, 2.0, Some(6.0));
+        harness.run_steps(3);
+        wait(&mut harness, "drawn", |app| app.looping.as_ref().is_some_and(|view| view.frames() == 1));
+        settle(&mut harness);
+        shoot(&mut harness, &shots, name);
+        harness.get_by_label("Compare").click();
+        harness.run_steps(3);
+        settle_stage(&mut harness);
+        shoot(&mut harness, &shots, &format!("{name}_compared"));
+    }
+}
+
 #[test]
 fn shots_for_the_readme() {
     let Some((shots, media)) = shot_folders() else { return };
@@ -633,4 +1039,29 @@ fn shots_for_the_readme() {
     app.add_layer(What::Text(Words { text: "WAIT, IT'S DUE TODAY?".into(), ..Default::default() }));
     settle_stage(&mut harness);
     shoot(&mut harness, &shots, "gif");
+
+    let dir = Scratch::new(&std::env::temp_dir()).unwrap();
+    let photo = dir.0.join("caught.png");
+    std::fs::write(&photo, laxy_core::media::frame_png(&film, None, 4.0, None).unwrap()).unwrap();
+    let mut harness = open(vec![photo], (1240.0, 860.0));
+    wait(&mut harness, "read", |app| app.jobs.iter().all(|job| job.info.is_some()));
+    harness.get_by_label("images").click();
+    harness.run_steps(3);
+    let app = harness.state_mut();
+    app.add_layer(What::Text(Words { text: "PLEASE KNOCK FIRST".into(), ..Default::default() }));
+    (app.settings.img_corners, app.settings.img_border) = (0.12, 0.25);
+    harness.run_steps(3);
+    wait(&mut harness, "made", |app| app.made_size().is_some());
+    settle(&mut harness);
+    shoot(&mut harness, &shots, "images");
+
+    let mut harness = open(vec![], (1240.0, 860.0));
+    harness.get_by_label("audio").click();
+    harness.run();
+    harness.get_by_label("Editor").click();
+    harness.run_steps(3);
+    let ctx = harness.ctx.clone();
+    harness.state_mut().add(&ctx, studio(&dir.0));
+    mix_a_little(&mut harness);
+    shoot(&mut harness, &shots, "audio");
 }

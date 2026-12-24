@@ -3,7 +3,57 @@
 Every release, newest first. Download the app from the
 [releases page](https://github.com/Laxy-VR/LaxyToolbox/releases).
 
-## v2.0.0 · 2026-12-23
+## v2.1.0 · 2026-12-24
+
+### Compress
+- **Put text, pictures and blur on a video.** Hide a face or a name, or put your
+  own name in a corner, with the mouse and for as long as you want. Every video
+  has its own, or all of them get the same.
+- **A volume slider,** for clips that are too quiet or too loud.
+
+### Audio
+- **An editor with tracks.** Open it with **Editor** in the Audio tool. Move,
+  trim, split and fade clips, let them crossfade, change their speed with or
+  without the pitch, and hear all of it while you work.
+- **24 effects** for every track and for the whole mix, each with its own
+  sliders: two equalizers, compressors, a gate, a limiter, denoise, de-hum,
+  delay, reverb, pitch, distortion and more. Presets to start from.
+
+### Images
+- **Edit a photo before you convert it.** Put text, stickers and blur on it with
+  the mouse, just like on a GIF, and caption bars above and below. Each photo has
+  its own, or all of them get the same.
+- **Any size in pixels,** round corners, a border, and denoise for photos made
+  in the dark.
+- **Copy the picture itself.** A new button on a finished picture lets you paste
+  it straight into a chat or a document. Handy for WebP and AVIF, which not every
+  program opens.
+
+### Everywhere
+- **Straighten** in the crop window, for photos, videos and GIFs.
+- **Every start is a clean one.** The tools begin with their usual settings, and
+  presets are how you keep your own. The settings page is still remembered.
+- **Faster.** Pictures and songs are converted a few at a time, about four times
+  as fast for a folder of photos. AVIF takes a tenth of the time for the same
+  quality and size, and the preview of a photo is there in half the time.
+
+### Fixed
+- **Strip metadata did nothing for a PNG.** The camera, the date and the place
+  where a photo was taken stayed in the file. If you shared a PNG that was made
+  with this option in v2.0.0, make it again. JPEG, WebP and AVIF were fine.
+- A video that was cropped small could be made **larger** again by a size limit
+  or a picked resolution. Resolution now only ever makes a video smaller, and
+  the predicted size knows about the crop.
+- A download with a name like "www.f1.com highlights" was thrown away when it was
+  finished.
+- Pictures with something like "%20d" in their name got another name, or failed.
+- When the subtitle file was gone, the video was made without subtitles. Now it
+  says so.
+- Joined files with a mono sound, like most microphones, came out a bit softer.
+- Hundreds of photos in the GIF tool made the window freeze.
+- Windows: the taskbar showed an empty icon until you clicked the window.
+
+## v2.0.0 · 2026-12-24
 
 **A new app, built from the ground up in Rust.** Everything version 1 could do
 is still here, with a new look. Your settings and presets carry over, and the

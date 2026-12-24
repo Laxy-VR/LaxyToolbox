@@ -150,6 +150,17 @@ impl Tail {
     }
 }
 
+/// Run to the end, with what goes to the standard output for `taker`.
+pub fn pour(cmd: Command, cancel: &AtomicBool, taker: impl FnOnce(ChildStdout) + Send + 'static) -> Result<(), Failure> {
+    let mut tail = Tail::default();
+    let status = watch(cmd, cancel, Some(Box::new(taker)), |line| tail.push(line));
+    match status.map_err(|e| format!("Could not start ffmpeg: {e}"))? {
+        None => Err(Failure::Cancelled),
+        Some(status) if status.success() => Ok(()),
+        Some(_) => Err(Failure::Failed(tail.into_lines())),
+    }
+}
+
 /// Run one stage. `progress` gets a fraction and ffmpeg's speed (2.0 is twice
 /// as fast as playing the file).
 pub fn stage(

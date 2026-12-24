@@ -1,17 +1,20 @@
-//! What people put on a loop: text, pictures, and covers that hide something.
-//! Places and sizes are parts of the picture, so they hold at every size.
+//! What people put on a loop, a picture or a video: text, pictures, and covers
+//! that hide something. Places and sizes are parts of the picture, so they hold at
+//! every size.
 
+use crate::media::{Info, probe};
 use crate::options::{Cover, Edge};
-use crate::plan::filter_path;
+use crate::plan::{Args, filter_path};
 use crate::tools;
 use serde::{Deserialize, Serialize};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 /// Red, green, blue.
 pub type Color = [u8; 3];
 
-/// What is on a loop.
+/// Everything that is on it.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Canvas {
@@ -33,7 +36,8 @@ pub struct Layer {
     /// Degrees, clockwise.
     pub turn: f64,
     pub opacity: f64,
-    /// When it shows, in seconds of the finished loop. No end is until the end.
+    /// When it shows, in seconds of the finished loop, or of the video as it was.
+    /// No end is until the end.
     pub from: f64,
     pub to: Option<f64>,
 }
@@ -88,6 +92,12 @@ impl Layer {
         matches!(&self.what, What::Text(words) if words.text.trim().is_empty())
     }
 
+    /// Whether it only blurs what is there, straight and fully, and so has no
+    /// colors of its own.
+    pub fn blurs(&self) -> bool {
+        matches!(&self.what, What::Cover { how, .. } if *how != Cover::Solid)
+    }
+
     pub fn shows_at(&self, seconds: f64) -> bool {
         seconds >= self.from && self.to.is_none_or(|to| seconds < to)
     }
@@ -118,7 +128,7 @@ pub(crate) struct Script<'a> {
 
 impl Script<'_> {
     /// Write it to `folder` and give the filter that draws it.
-    pub fn write(&self, folder: &Path, name: &str) -> std::io::Result<String> {
+    pub fn write(&self, folder: &Path) -> std::io::Result<String> {
         let Self { words, surface: (w, h), picture, at: (x, y), .. } = *self;
         let size = picture.0.min(picture.1) * words.size;
         // Lines break a little before the sides of the picture.
@@ -147,12 +157,15 @@ impl Script<'_> {
             turn = -self.turn,
             clear = ((1.0 - self.opacity.clamp(0.0, 1.0)) * 255.0).round() as u8,
         );
-        let (list, font) = (folder.join(name), folder.join("Anton-Regular.ttf"));
+        // One folder can hold those of many files and moments.
+        let mut hash = DefaultHasher::new();
+        file.hash(&mut hash);
+        let (list, font) = (folder.join(format!("{:x}.ass", hash.finish())), folder.join("Anton-Regular.ttf"));
         std::fs::write(&list, file)?;
         if !font.exists() {
             std::fs::write(font, include_bytes!("../../../assets/Anton-Regular.ttf"))?;
         }
-        Ok(format!("subtitles=filename={}:fontsdir={}:alpha=1", filter_path(&list), filter_path(folder)))
+        Ok(format!("subtitles=filename={}:fontsdir={}", filter_path(&list), filter_path(folder)))
     }
 }
 
@@ -180,9 +193,9 @@ pub fn draw_text(words: &Words, (w, h): (u32, u32), folder: &Path) -> Option<Tex
     let script = Script {
         words, surface, picture: (w, h), at: (w, h), turn: 0.0, opacity: 1.0, time: (0.0, None),
     };
-    let draw = script.write(folder, "preview.ass").ok()?;
+    let draw = script.write(folder).ok()?;
     let mut cmd = tools::command(tools::path("ffmpeg"));
-    let blank = format!("color=c=black@0:s={across}x{down}:r=25:d=0.04,format=rgba,{draw}");
+    let blank = format!("color=c=black@0:s={across}x{down}:r=25:d=0.04,format=rgba,{draw}:alpha=1");
     cmd.args(["-v", "error", "-f", "lavfi", "-i", &blank, "-frames:v", "1"]);
     cmd.args(["-f", "rawvideo", "-pix_fmt", "rgba", "-"]);
     let raw = tools::output(&mut cmd, Duration::from_secs(20)).ok()?.stdout;
@@ -203,6 +216,172 @@ pub fn draw_text(words: &Words, (w, h): (u32, u32), folder: &Path) -> Option<Tex
     })
 }
 
+/// What layers are put on.
+pub(crate) struct Surface<'a> {
+    pub size: (u32, u32),
+    /// The size that the letters are made for: a smaller try keeps its lines.
+    pub letters: (u32, u32),
+    /// Where the clock of the layers is when this begins. None is a picture, where
+    /// all of them show.
+    pub start: Option<f64>,
+    /// The pixels that ffmpeg mixes them in. "auto" keeps clear parts clear.
+    pub pixels: &'static str,
+    pub scratch: &'a Path,
+}
+
+/// Layers, and what is known about the pictures among them.
+#[derive(Clone, Default)]
+pub(crate) struct Painting<'a> {
+    layers: Vec<&'a Layer>,
+    /// By the id of the layer.
+    pictures: Vec<(u32, Info)>,
+}
+
+impl<'a> Painting<'a> {
+    pub fn new(canvas: &'a Canvas) -> Result<Self, String> {
+        let layers: Vec<_> = canvas.layers.iter().filter(|layer| !layer.is_empty()).collect();
+        let mut pictures = Vec::new();
+        for layer in &layers {
+            if let What::Picture { path, .. } = &layer.what {
+                let info = probe(path).ok().filter(|info| info.width > 0 && info.height > 0);
+                let name = path.file_name().unwrap_or_default().to_string_lossy();
+                let info = info.ok_or_else(|| format!("the picture {name} on it can't be read anymore"))?;
+                pictures.push((layer.id, info));
+            }
+        }
+        Ok(Self { layers, pictures })
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.layers.is_empty()
+    }
+
+    /// How many inputs it needs.
+    pub fn pictures(&self) -> usize {
+        self.pictures.len()
+    }
+
+    /// Whether anything but the picture itself shows.
+    pub fn has_colors(&self) -> bool {
+        self.layers.iter().any(|layer| !layer.blurs())
+    }
+
+    pub fn inputs(&self, mut args: Args) -> Args {
+        for layer in &self.layers {
+            if let What::Picture { path, .. } = &layer.what {
+                let moves = self.pictures.iter().any(|(id, info)| *id == layer.id && !info.still);
+                args = if moves { args.add(["-stream_loop", "-1"]) } else { args };
+                args = args.and_input(path, None);
+            }
+        }
+        args
+    }
+
+    /// The filters that put them on what comes before. `input` is the first of the
+    /// inputs, and `tag` makes the names in the graph its own.
+    pub fn filters(&self, on: &Surface, mut input: usize, tag: &str) -> Result<String, String> {
+        let mut graph = String::new();
+        for (n, layer) in self.layers.iter().enumerate() {
+            graph += &self.layer(on, layer, input, &format!("{tag}{n}"))?;
+            input += usize::from(matches!(layer.what, What::Picture { .. }));
+        }
+        Ok(graph)
+    }
+
+    fn layer(&self, on: &Surface, layer: &Layer, input: usize, n: &str) -> Result<String, String> {
+        let (w, h) = (f64::from(on.size.0), f64::from(on.size.1));
+        let start = on.start.unwrap_or(0.0);
+        let (from, to) = (layer.from - start, layer.to.map(|to| to - start));
+        let when = match to {
+            _ if on.start.is_none() => String::new(),
+            None if from <= 0.0 => String::new(),
+            None => format!(":enable='gte(t,{from:.3})'"),
+            Some(to) => format!(":enable='gte(t,{from:.3})*lt(t,{to:.3})'"),
+        };
+        let see = match layer.opacity {
+            1.0.. => String::new(),
+            part => format!(",colorchannelmixer=aa={:.3}", part.max(0.0)),
+        };
+        let turned = if layer.turn == 0.0 { String::new() } else {
+            let angle = layer.turn.to_radians();
+            format!(",rotate={angle:.5}:ow=rotw({angle:.5}):oh=roth({angle:.5}):c=none")
+        };
+        let mix = format!("format={}", on.pixels);
+        let center = format!("x={:.2}-w/2:y={:.2}-h/2:{mix}", layer.x * w, layer.y * h);
+        Ok(match &layer.what {
+            What::Text(words) => {
+                let size = (f64::from(on.letters.0), f64::from(on.letters.1));
+                let script = Script {
+                    words,
+                    surface: size,
+                    picture: size,
+                    at: (layer.x * size.0, layer.y * size.1),
+                    turn: layer.turn,
+                    opacity: layer.opacity,
+                    time: if on.start.is_none() { (0.0, None) } else { (from, to) },
+                };
+                let draw = script.write(on.scratch).map_err(|e| e.to_string())?;
+                format!(",{draw}{}", if on.pixels == "auto" { ":alpha=1" } else { "" })
+            }
+            What::Picture { width, .. } => {
+                let info = self.pictures.iter().find(|(id, _)| *id == layer.id).map(|(_, info)| info);
+                let info = info.ok_or("a picture on it is missing")?;
+                let across = (width * w).max(1.0);
+                let down = (across * f64::from(info.height) / f64::from(info.width)).max(1.0);
+                // A moving one starts when it appears, and ends with what it is on.
+                let (begin, end) = if info.still || on.start.is_none() {
+                    (String::new(), "")
+                } else {
+                    // Rounds that are over by now don't have to be played first.
+                    let begin = if from < 0.0 { from % info.duration.max(0.1) } else { from };
+                    (format!(",setpts=PTS-STARTPTS+{begin:.3}/TB"), ":shortest=1")
+                };
+                format!(
+                    "[l{n}];{}format=rgba,scale={across:.0}:{down:.0}:flags=lanczos{turned}{see}{begin}[p{n}];\
+                     [l{n}][p{n}]overlay={center}{end}{when}",
+                    stream(input, info)
+                )
+            }
+            What::Cover { how: Cover::Solid, width, height, color, .. } => {
+                let (across, down) = ((width * w).max(1.0), (height * h).max(1.0));
+                format!(
+                    "[l{n}];color=c={}:s={across:.0}x{down:.0}:r=25:d=0.04,format=rgba{turned}{see}[p{n}];\
+                     [l{n}][p{n}]overlay={center}{when}",
+                    hex(*color)
+                )
+            }
+            What::Cover { how, width, height, strength, .. } => {
+                // Kept inside the picture: there is nothing to blur outside it.
+                let span = |middle: f64, part: f64, all: f64| {
+                    let from = ((middle - part / 2.0) * all).round().clamp(0.0, all - 2.0);
+                    let to = ((middle + part / 2.0) * all).round().clamp(from + 2.0, all);
+                    (from, to - from)
+                };
+                let ((x, across), (y, down)) = (span(layer.x, *width, w), span(layer.y, *height, h));
+                let filter = if *how == Cover::Blur {
+                    format!("gblur=sigma={:.2}", (across.min(down) * (0.03 + 0.2 * strength)).max(1.0))
+                } else {
+                    let block = (across.max(down) * (0.04 + 0.2 * strength)).round().max(2.0);
+                    format!("pixelize=w={block}:h={block}")
+                };
+                format!(
+                    ",split[l{n}][m{n}];[m{n}]crop={across}:{down}:{x}:{y},{filter}[p{n}];\
+                     [l{n}][p{n}]overlay=x={x}:y={y}:{mix}{when}"
+                )
+            }
+        })
+    }
+}
+
+/// `[0:v:0]`, or the group that holds the tiles of an iPhone photo.
+pub(crate) fn stream(input: usize, info: &Info) -> String {
+    info.tile_group.map_or(format!("[{input}:v:0]"), |group| format!("[{input}:g:{group}]"))
+}
+
+pub(crate) fn hex([r, g, b]: Color) -> String {
+    format!("0x{r:02X}{g:02X}{b:02X}")
+}
+
 /// Files with the shape of a frame of this size: how opaque each pixel is with
 /// round corners, and the border itself.
 pub(crate) fn frame_files(
@@ -212,6 +391,12 @@ pub(crate) fn frame_files(
     border: f64,
     color: Color,
 ) -> std::io::Result<(PathBuf, PathBuf)> {
+    let mask_file = folder.join(format!("corners_{w}x{h}.pgm"));
+    let ring_file = folder.join(format!("border_{w}x{h}.pam"));
+    if ring_file.exists() {
+        // From an earlier try at the same size, with another quality.
+        return Ok((mask_file, ring_file));
+    }
     // How far a pixel is outside a rounded box that starts `inset` from the sides.
     let outside = |x: u32, y: u32, inset: f64| {
         let radius = (radius - inset).max(0.0);
@@ -231,18 +416,11 @@ pub(crate) fn frame_files(
             ring.push(((1.0 - inner) * 255.0).round() as u8);
         }
     }
-    let write = |name: String, head: String, pixels: Vec<u8>| {
-        let file = folder.join(name);
-        std::fs::write(&file, [head.into_bytes(), pixels].concat()).map(|()| file)
-    };
-    Ok((
-        write(format!("corners_{w}x{h}.pgm"), format!("P5\n{w} {h}\n255\n"), mask)?,
-        write(
-            format!("border_{w}x{h}.pam"),
-            format!("P7\nWIDTH {w}\nHEIGHT {h}\nDEPTH 4\nMAXVAL 255\nTUPLTYPE RGB_ALPHA\nENDHDR\n"),
-            ring,
-        )?,
-    ))
+    let write = |file: &Path, head: String, pixels: Vec<u8>| std::fs::write(file, [head.into_bytes(), pixels].concat());
+    write(&mask_file, format!("P5\n{w} {h}\n255\n"), mask)?;
+    let head = format!("P7\nWIDTH {w}\nHEIGHT {h}\nDEPTH 4\nMAXVAL 255\nTUPLTYPE RGB_ALPHA\nENDHDR\n");
+    write(&ring_file, head, ring)?;
+    Ok((mask_file, ring_file))
 }
 
 #[cfg(test)]
@@ -271,8 +449,9 @@ mod tests {
             words: &words, surface: (100.0, 50.0), picture: (100.0, 50.0), at: (10.0, 20.0),
             turn: 90.0, opacity: 0.5, time: (1.5, Some(62.25)),
         };
-        script.write(&dir.0, "a.ass").unwrap();
-        let file = std::fs::read_to_string(dir.0.join("a.ass")).unwrap();
+        script.write(&dir.0).unwrap();
+        let mut files = std::fs::read_dir(&dir.0).unwrap().map(|file| file.unwrap().path());
+        let file = std::fs::read_to_string(files.find(|file| file.extension().unwrap() == "ass").unwrap()).unwrap();
         assert!(file.contains("Style: text,Odd  Font,7.25,"), "{file}");
         let line = "Dialogue: 0,0:00:01.50,0:01:02.25,text,{\\pos(10.00,20.00)\\frz-90.00\\alpha&H80&}";
         assert!(file.contains(line), "{file}");

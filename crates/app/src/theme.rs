@@ -235,6 +235,12 @@ pub enum Icon {
     /// Something hidden: a square of blocks.
     Hide,
     Front,
+    /// Two halves with a line between them.
+    Split,
+    Undo,
+    Redo,
+    /// Back to where it begins.
+    Start,
 }
 
 impl Icon {
@@ -345,6 +351,20 @@ impl Icon {
                 path(&[(3.0, 2.5), (13.0, 2.5)]);
                 path(&[(8.0, 13.5), (8.0, 5.8)]);
                 path(&[(4.8, 8.8), (8.0, 5.6), (11.2, 8.8)]);
+            }
+            Self::Split => {
+                path(&[(5.5, 3.5), (2.0, 3.5), (2.0, 12.5), (5.5, 12.5)]);
+                path(&[(10.5, 3.5), (14.0, 3.5), (14.0, 12.5), (10.5, 12.5)]);
+                path(&[(8.0, 1.5), (8.0, 14.5)]);
+            }
+            Self::Undo | Self::Redo => {
+                let side = |x: f32| if self == Self::Undo { x } else { 16.0 - x };
+                path(&[(3.0, 6.0), (10.0, 6.0), (12.6, 7.4), (13.4, 10.0), (12.6, 12.4)].map(|(x, y)| (side(x), y)));
+                path(&[(6.0, 3.0), (3.0, 6.0), (6.0, 9.0)].map(|(x, y)| (side(x), y)));
+            }
+            Self::Start => {
+                path(&[(3.5, 3.0), (3.5, 13.0)]);
+                path(&[(12.8, 3.0), (6.0, 8.0), (12.8, 13.0), (12.8, 3.0)]);
             }
             Self::More => {
                 for x in [3.5, 8.0, 12.5] {

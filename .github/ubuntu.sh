@@ -7,7 +7,7 @@ export DEBIAN_FRONTEND=noninteractive
 apt-get -qq update
 apt-get -qq install -y --no-install-recommends \
     build-essential ca-certificates cmake curl file git xz-utils \
-    fontconfig fonts-dejavu-core imagemagick libegl1 libgl1 libgl1-mesa-dri \
+    fontconfig fonts-dejavu-core imagemagick libasound2-dev libegl1 libgl1 libgl1-mesa-dri \
     libx11-xcb1 libxcursor1 libxi6 libxkbcommon-x11-0 libxrandr2 mesa-vulkan-drivers \
-    x11-utils xauth xvfb >/dev/null
+    pkg-config x11-utils xauth xvfb >/dev/null
 curl -fsSL https://sh.rustup.rs | sh -s -- -y -q --profile minimal -c clippy --default-toolchain "$RUST"

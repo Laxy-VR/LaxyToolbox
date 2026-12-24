@@ -223,6 +223,7 @@ choices! {
         Max2160 = "Max 2160p",
         Max1080 = "Max 1080p",
         Max720 = "Max 720p",
+        Custom = "Custom…",
     }
 
     AudFormat {
@@ -383,6 +384,26 @@ impl GifColors {
             Self::C256 => 256,
             Self::C128 => 128,
             Self::C64 => 64,
+        }
+    }
+}
+
+impl ImgResize {
+    pub fn max_height(self) -> Option<u32> {
+        match self {
+            Self::Max2160 => Some(2160),
+            Self::Max1080 => Some(1080),
+            Self::Max720 => Some(720),
+            Self::Keep | Self::X2 | Self::X15 | Self::X05 | Self::Custom => None,
+        }
+    }
+
+    pub fn factor(self) -> Option<f64> {
+        match self {
+            Self::X2 => Some(2.0),
+            Self::X15 => Some(1.5),
+            Self::X05 => Some(0.5),
+            _ => None,
         }
     }
 }

@@ -11,7 +11,8 @@ to learn.
 ## Getting started
 
 You need a recent stable Rust (edition 2024), and on Linux the usual build
-tools (a C compiler and cmake).
+tools (a C compiler, cmake and pkg-config) and the headers of ALSA
+(`alsa-lib-devel` on Fedora, `libasound2-dev` on Ubuntu).
 
 ```bash
 ./tools.sh                               # ffmpeg, ffprobe and qjs, pinned, into tools/linux
@@ -49,8 +50,8 @@ flowchart LR
     end
     subgraph core["crates/core · no interface at all"]
         convert --> plan
-        plan --> gif & grade & estimate
-        gif --> gifenc & layers
+        plan --> gif & layers & estimate
+        gif --> gifenc & layers & grade
         convert --> run
         download --> run
     end
@@ -63,12 +64,14 @@ flowchart LR
 
 | Module | What it does |
 |---|---|
-| `options` | Every menu, as an enum with labels. **The labels are stored in the settings file**, so changing one drops that choice for everybody who saved it. |
-| `settings` | One struct for every control. The window edits it, the planner reads it, and it is the format of the settings file and the presets. |
-| `config` | What is remembered between runs: settings, preferences, presets. Shares its file with version 1. |
+| `options` | Every menu, as an enum with labels. **The labels are stored in presets**, so changing one drops that choice for everybody who saved it. |
+| `settings` | One struct for every control. The window edits it, the planner reads it, and it is the format of a preset. |
+| `config` | What is remembered between runs: preferences and presets, not the settings of the tools. Shares its file with version 1. |
 | `media` | What kind of file something is, and what ffprobe says about it. |
 | `plan` | One file plus the settings gives the commands to run (`Plan`: one or more attempts, each a list of stages), and the names of the results. Runs nothing itself. |
-| `gif`, `layers` | The same for loops, with everything that can be on them. |
+| `gif` | The same for loops and pictures. |
+| `layers` | Text, pictures and covers as ffmpeg filters, for loops, pictures and videos. |
+| `mix`, `effects` | The project of the audio editor as one ffmpeg graph, and the table of effects. |
 | `gifenc` | The GIF encoder. ffmpeg sends it full color frames. |
 | `grade` | Color grading as ffmpeg filters, for loops and pictures. |
 | `estimate`, `notes` | Predicted sizes, bitrates for a limit, and the line of advice. |
@@ -85,7 +88,8 @@ flowchart LR
 | `app` | What the app knows and does. |
 | `screen` | Draws the window: sidebar, queue, settings, bottom bar, questions. |
 | `stage` | Above the queue: before and after, the film strip, the waveform. |
-| `loops` | The GIF editor. |
+| `loops` | The editor of layers: on a playing loop, on a picture, and on one moment of a video. |
+| `mixer`, `rack`, `player` | The audio editor: tracks, the effects on them, and playing the mix. |
 | `tools/*` | One file for each tool: its name, icon, which files it takes, its settings. |
 | `widgets`, `theme` | Controls that egui doesn't have, and colors, fonts and icons. |
 | `work` | Background threads. |
@@ -98,7 +102,8 @@ egui draws the whole window again on every frame, so nothing slow may happen
 there. Long work runs on threads in `work`, which **never touch the app**. They
 send a `Msg`, ask for a repaint, and `App::handle` deals with it on the next
 frame. A batch gets a copy of the settings when it starts, so changing them
-halfway changes nothing.
+halfway changes nothing. Videos and GIFs go one by one, because each of them
+uses the whole processor. Pictures and songs go four at a time.
 
 ### The previews
 
@@ -113,16 +118,20 @@ halfway changes nothing.
   backdrop without layers. When it is quiet, the real file replaces that. Text
   comes from libass both times, so it looks the same. Blur is only imitated
   live.
+- **On a video** the editor shows one moment (`plan::still`), not a real encode;
+  *Compare* does that. Layers on a video are timed by the **clock of the file as it
+  was**, so a trim, a split or another speed doesn't move them. Those on a loop
+  follow the finished loop. That is why `Cut` keeps the two apart.
 
 ### Where data lives
 
 | What | Windows | Linux |
 |---|---|---|
-| Settings, presets | `~\.laxy_compressor.json` | `~/.config/LaxyToolbox/config.json` |
+| Preferences, presets | `~\.laxy_compressor.json` | `~/.config/LaxyToolbox/config.json` |
 | yt-dlp, `last_download.log`, `errors.log` | `%LOCALAPPDATA%\LaxyCompressor\` | `~/.local/share/LaxyToolbox/` |
 | Work in progress (`.laxy_*`) | next to where the result goes | the same |
 
-The first two are the places version 1 used. Values in the settings file that
+The first two are the places version 1 used. Values in the first file that
 this version doesn't know are written back untouched.
 
 ## Adding something
@@ -196,6 +205,20 @@ Before a release:
 
 ## Lessons
 
+### The audio editor
+
+- **What plays is what is exported:** `Project::recipe` makes one graph for both.
+  When it changes, ffmpeg makes the whole mix again and the old one plays on
+  until the new one has passed that moment.
+- **Filters can be late.** `afftdn` is 25 ms, `alimiter` 5 ms without
+  `latency=1`. The test `every_effect_works_from_end_to_end` catches that, and
+  values at the ends of a slider that ffmpeg refuses.
+- ffmpeg makes mono 3 dB softer when it becomes stereo, so mono goes through
+  `pan`.
+- `adeclick` below a threshold of about 1.8 takes a hundred times as long.
+- Count in samples, not seconds: that is why a split can't be heard.
+- The sound device runs ahead of what is heard, 170 ms with PipeWire.
+
 ### ffmpeg
 
 - **The version is pinned** in `tools.sh`, with checksums. Only pin the last
@@ -219,6 +242,12 @@ Before a release:
   says what a graphics card can do, for every codec apart.
 - **iPhone photos are a grid of tiles** in one stream group. Read as a normal
   stream you get a single tile.
+- **`-map_metadata -1` leaves the EXIF in a PNG,** with the place where a photo
+  was taken: it travels with the frame. `sidedata=mode=delete:type=31` takes it
+  out; 9.1 has no name for that number, so check it when ffmpeg changes. The
+  test `a_stripped_picture_says_nothing_about_itself` does.
+- **A picture is a loop of one frame** (`as_loop` in `gif`), so whatever can be
+  put on a GIF works on a photo too.
 - **`colorbalance` does nothing to gray.** Tints use a curve for each channel.
 - **Many color filters forget transparency.** `grade::keep_clear` puts it back.
 - **`palettegen stats_mode=diff` forgets what stands still,** such as stickers

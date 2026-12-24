@@ -49,8 +49,8 @@ cards can't run that driver, so there the app uses the CPU, and says so.
 
 The app looks for a new version when it starts (you can turn that off).
 Click the notice and it downloads the new version, checks it against the
-published checksum, replaces itself, and starts again. Settings and presets
-from version 1 carry over.
+published checksum, replaces itself, and starts again. Presets from version 1
+carry over.
 
 ## The window
 
@@ -63,10 +63,10 @@ tool works on the files it can use and leaves the rest alone.
 
 | Tool | What it shows |
 |---|---|
-| **Compress** | The original and the result side by side, with a line to drag between them. The result is a real piece, made with your settings. Under it is a film strip with handles to trim. |
+| **Compress** | The original and the result side by side, with a line to drag between them. The result is a real piece, made with your settings. Under it is a film strip with handles to trim. With text or blur on the video it is an editor, to move that around. |
 | **GIF** | The editor: the finished loop plays with its real size in bytes, and you place text, pictures and blur on it with the mouse. |
-| **Images** | The original and the result side by side, with their real sizes. |
-| **Audio** | The waveform, with handles to trim. |
+| **Images** | The original and the result side by side, with their real sizes, or the editor when there is something on the photo. |
+| **Audio** | The waveform, with handles to trim. **Editor** opens the one with tracks. |
 
 One button next to *Add files* hides or shows it, and the app remembers that.
 
@@ -95,16 +95,24 @@ part* keeps several pieces of one video and puts them behind each other.
 another shape get black bars. **Cut only** trims without re-encoding, which
 is instant and lossless, but the cuts snap to the nearest keyframe.
 
+**On the picture:** text in any font, pictures and stickers, and boxes that blur,
+pixelate or cover something, like a face or a name. Drag them where you want
+them, look around with the film strip, and choose from when until when each one
+shows. A box stays where you put it, so for something that moves, use a few
+behind each other.
+
+**Volume** makes a quiet clip louder without crackling, or a loud one softer.
+
 **Test 5 seconds** makes a sample from the middle and opens it.
 
 **Under advanced:** encoding speed, frame rate, playback speed (0.25x to 4x),
-crop (black bars, 9:16, 1:1, or a box that you draw), rotate or flip,
+crop (black bars, 9:16, 1:1, or a box that you draw and can turn), rotate or flip,
 denoise, subtitles burned into the picture (.srt, .ass or .vtt), and which
 audio track to keep, by the names OBS gave them, or all of them mixed.
 
 **Handled for you:** interlaced video is deinterlaced, HDR and 10 bit stay as
-they are in H.265 and AV1 and are tone mapped properly otherwise, and phone
-videos keep their shape.
+they are in H.265 and AV1 and are tone mapped properly otherwise (also with text
+or a picture on it, which would glare in HDR), and phone videos keep their shape.
 
 ### GIF
 
@@ -142,9 +150,18 @@ APNG (every color, soft edges), or every frame as a PNG.
 
 Convert PNG, JPEG, WebP, BMP, TIFF, AVIF and iPhone HEIC photos to WebP,
 AVIF, JPEG or PNG. Set a size limit and it lowers the quality, then the
-size of the picture, until the file fits. Resize, crop, rotate, and strip
-the metadata (camera, date and GPS location) before you share a photo.
-Transparency stays in WebP and PNG, and becomes white in JPEG and AVIF.
+size of the picture, until the file fits. Resize to any size, crop, straighten,
+rotate, and strip the metadata (camera, date and GPS location) before you share a
+photo. Transparency stays in WebP and PNG, and becomes white in JPEG and AVIF.
+
+**On the picture:** text, stickers, blur and caption bars, just like on a GIF.
+Every photo has its own, or all of them get the same, like your name in a corner.
+Round corners, a border, and denoise for photos made in the dark are there too.
+
+**Copy the picture itself** with the button on a finished one, and paste it
+straight into a chat or a document.
+
+![A photo with a text, round corners and a border](docs/images.png)
 
 ### Colors, for GIFs and images
 
@@ -160,6 +177,15 @@ Take the audio out of videos, or convert audio files, to MP3, M4A, Opus
 (smallest), FLAC or WAV (lossless), or **Copy original** (the untouched
 track, instantly). Trim, join, change the speed, pick or mix tracks, and even
 out the volume.
+
+**The editor** puts everything in the queue on tracks. Move, trim, split and fade
+clips, let them crossfade, and change their speed with or without the pitch. Every
+track, and the whole mix, can have effects: 24 of them, like equalizers,
+compressors, a gate, a limiter, denoise, de-hum, delay, reverb and pitch, each with
+its own sliders and presets to start from. You hear all of it while you work, and
+**Export the mix** saves it in the format you picked.
+
+![The audio editor with three tracks and effects](docs/audio.png)
 
 ### Download
 
@@ -184,7 +210,9 @@ already compress their videos. To do more with one, right click it and choose
   error leaves nothing behind and never costs you an older file.
 - Progress also shows on the taskbar button. When a batch is done while you
   are doing something else, the app says so.
-- **Presets** come with a few for Discord and archiving, and save your own.
+- **Every start is a clean one:** the tools begin with their usual settings.
+  Save what you want to keep as a **preset**. A few for Discord and archiving
+  are already there.
 - Double click a finished file to open it. **Right click** to open it, show
   it in its folder, copy it (to paste into Discord, for example), or crop it.
 - The picture button under the film strip saves the frame you see as a PNG.
@@ -202,7 +230,7 @@ all back, except your presets.
 | Keys | What they do |
 |---|---|
 | Ctrl+O | Add files |
-| Ctrl+V | Add copied files, put a copied picture on a GIF, or paste a link into Download |
+| Ctrl+V | Add copied files, put a copied picture on what you are editing, or paste a link into Download |
 | Enter | Start |
 | Up, Down | Select another file |
 | Alt+Up, Alt+Down | Move the file up or down (or drag it) |
@@ -211,8 +239,9 @@ all back, except your presets.
 | I, O | Start and end of the trim, at the line |
 | Esc | Close the settings |
 
-In the GIF editor: Space plays and pauses, the arrows move the selected text
-or picture (Shift for bigger steps), Delete removes it, and Esc lets go of it.
+With a text, picture or box selected, the arrows move it (Shift for bigger steps),
+Delete removes it, and Esc lets go of it. In the GIF and audio editors Space plays
+and pauses.
 
 ## Where your files go
 
@@ -247,7 +276,7 @@ There are no accounts, no analytics and no tracking.
 
 | What | Windows | Linux |
 |---|---|---|
-| Settings and presets | `%USERPROFILE%\.laxy_compressor.json` | `~/.config/LaxyToolbox/config.json` |
+| The settings page and presets | `%USERPROFILE%\.laxy_compressor.json` | `~/.config/LaxyToolbox/config.json` |
 | ffmpeg (unpacked at the first start, about 200 MB), yt-dlp and the logs | `%LOCALAPPDATA%\LaxyCompressor\` | `~/.local/share/LaxyToolbox/` |
 
 **To uninstall,** turn off the right-click menu in the settings if you used

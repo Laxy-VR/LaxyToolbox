@@ -1,4 +1,4 @@
-use super::{Cx, Page, colors, crop, degrees, percent, frame_pair, has_range, join, parts, range, seconds_text};
+use super::{Cx, Page, colors, crop, degrees, percent, frame_pair, has_range, join, parts, pixels, range, seconds_text};
 use crate::app::Action;
 use crate::theme::{Icon, Palette, mono};
 use crate::widgets::{self, Weight, amount, check, color, field, folded, heading, menu, row, segmented};
@@ -166,26 +166,11 @@ fn size(ui: &mut Ui, cx: &mut Cx) {
         "The Max choices cap the height and never upscale; 480p is plenty for chat. An emote or \
          sticker is exactly what Discord wants.",
     );
-    let info = cx.job.and_then(|job| Some((job.info.as_ref()?, job.crop)));
-    let source = info.map(|(info, crop)| crop.map_or((info.width, info.height), |c| (c.w, c.h)));
-    let now = source.map(|(w, h)| gif_output_dims(w, h, cx.s));
-    let hint = |side: Option<u32>| side.map_or("auto".into(), |side: u32| side.to_string());
-    let hints = (hint(now.map(|n| n.0)), hint(now.map(|n| n.1)));
-    row(ui, "Pixels", |ui, label| {
-        let typed = cx.s.gif_size == GifSize::Custom;
-        let mut empty = (String::new(), String::new());
-        let (w, h) = if typed { (&mut cx.s.gif_custom_w, &mut cx.s.gif_custom_h) } else { (&mut empty.0, &mut empty.1) };
-        let across = field(ui, w, &hints.0, 64.0, label);
-        ui.label("×");
-        let both = across | field(ui, h, &hints.1, 64.0, label);
-        if !typed && empty != Default::default() {
-            // Typing in one is all it takes; the other follows.
-            (cx.s.gif_custom_w, cx.s.gif_custom_h) = empty;
-            cx.s.gif_size = GifSize::Custom;
-        }
-        both
-    })
-    .on_hover_text("Type any width or height. Leave one empty and it follows the shape of the picture.");
+    let now = cx.job.and_then(|job| Some(gif_output_dims(job.info.as_ref()?.shape(job.crop), cx.s)));
+    let typed = cx.s.gif_size == GifSize::Custom;
+    if pixels(ui, typed, &mut cx.s.gif_custom_w, &mut cx.s.gif_custom_h, now) {
+        cx.s.gif_size = GifSize::Custom;
+    }
     if matches!(cx.s.gif_custom(), (Some(_), Some(_))) || cx.joined {
         let tip = "When the picture has another shape than the GIF. Empty edges are see-through, or \
                    black in an MP4.";
@@ -196,14 +181,19 @@ fn size(ui: &mut Ui, cx: &mut Cx) {
     menu(ui, "Rotate", &mut cx.s.gif_style.rotate, true, tip);
 }
 
+/// Round corners and a border, for loops and pictures.
+pub fn frame(ui: &mut Ui, corners: &mut f64, border: &mut f64, ink: &mut [u8; 3], clears: bool) {
+    let tip = if clears { "All the way is a circle, or an oval." } else { "An MP4 can't have them." };
+    amount(ui, "Round corners", corners, 0.0..=1.0, 0.0, percent, clears, tip);
+    amount(ui, "Border", border, 0.0..=1.0, 0.0, percent, true, "");
+    if *border > 0.0 {
+        color(ui, "Border color", ink);
+    }
+}
+
 fn edges(ui: &mut Ui, cx: &mut Cx, clears: bool) {
     let style = &mut cx.s.gif_style;
-    let tip = "All the way is a circle, or an oval. An MP4 can't have them.";
-    amount(ui, "Round corners", &mut style.corners, 0.0..=1.0, 0.0, percent, clears, tip);
-    amount(ui, "Border", &mut style.border, 0.0..=1.0, 0.0, percent, true, "");
-    if style.border > 0.0 {
-        color(ui, "Border color", &mut style.border_color);
-    }
+    frame(ui, &mut style.corners, &mut style.border, &mut style.border_color, clears);
     let tip = "Makes one color see-through, like a green screen or a plain background. An MP4 can't do that.";
     check(ui, &mut style.clear, "See-through background", clears, tip);
     if style.clear && clears {
@@ -220,7 +210,7 @@ fn edges(ui: &mut Ui, cx: &mut Cx, clears: bool) {
 
 /// What is on the picture: buttons to add something, and a row for each, with
 /// its controls under the selected one.
-fn layers(ui: &mut Ui, cx: &mut Cx) {
+pub fn layers(ui: &mut Ui, cx: &mut Cx) {
     ui.horizontal(|ui| {
         for (icon, text, tip, action) in [
             (Icon::Text, "Text", "Then drag it anywhere on the picture.", Action::AddText),
@@ -238,8 +228,10 @@ fn layers(ui: &mut Ui, cx: &mut Cx) {
             }
         }
     });
+    // A video has no white bars around it.
+    let film = cx.s.tool == Tool::Compress;
     let Canvas { caption, below, .. } = &mut *cx.canvas;
-    for (name, text, hint) in [("Caption", caption, "in a white bar above it"), ("Caption below", below, "in a white bar below it")] {
+    for (name, text, hint) in [("Caption", caption, "in a white bar above it"), ("Caption below", below, "in a white bar below it")].into_iter().filter(|_| !film) {
         row(ui, name, |ui, label| {
             let width = ui.available_width();
             field(ui, text, hint, width, label)
@@ -265,10 +257,12 @@ fn layers(ui: &mut Ui, cx: &mut Cx) {
             });
         });
         if here {
-            let seconds = cx.editor.as_ref().and_then(|editor| editor.seconds());
+            // A picture has no time to choose from.
+            let seconds = cx.editor.as_ref().filter(|_| cx.s.tool != Tool::Images).and_then(|editor| editor.seconds());
+            let moment = cx.editor.as_ref().and_then(|editor| editor.moment());
             let write = cx.editor.as_mut().is_some_and(|editor| std::mem::take(&mut editor.write));
             Frame::new().inner_margin(Margin { left: 10, right: 0, top: 2, bottom: 8 }).show(ui, |ui| {
-                controls(ui, &mut cx.canvas.layers[at], cx.fonts, seconds, write);
+                controls(ui, &mut cx.canvas.layers[at], cx.fonts, seconds, moment, write);
             });
         }
     }
@@ -309,7 +303,8 @@ fn layer_row(ui: &mut Ui, icon: Icon, name: &str, here: bool) -> Response {
     response.on_hover_cursor(CursorIcon::PointingHand)
 }
 
-fn controls(ui: &mut Ui, layer: &mut Layer, fonts: &[String], length: Option<f64>, write: bool) {
+/// `length` is how long it can show, and `moment` what the window shows of a video.
+fn controls(ui: &mut Ui, layer: &mut Layer, fonts: &[String], length: Option<f64>, moment: Option<f64>, write: bool) {
     let mut turns = true;
     let mut fades = true;
     match &mut layer.what {
@@ -350,6 +345,21 @@ fn controls(ui: &mut Ui, layer: &mut Layer, fonts: &[String], length: Option<f64
             layer.to = Some(to).filter(|to| *to < length - 0.05);
         }
         response
+    });
+    // A slider is too coarse for a long video.
+    let Some(moment) = moment else { return };
+    row(ui, "", |ui, _| {
+        let tip = "Shows from the moment that you see now. Look around with the bar under the video.";
+        let first = widgets::button(ui, None, "From here", Weight::Normal).on_hover_text(tip);
+        if first.clicked() {
+            layer.from = moment;
+            layer.to = layer.to.filter(|to| *to > moment);
+        }
+        if widgets::button(ui, None, "Until here", Weight::Normal).on_hover_text("Gone from this moment on.").clicked() && moment > 0.0 {
+            layer.to = Some(moment);
+            layer.from = if layer.from < moment { layer.from } else { 0.0 };
+        }
+        first
     });
 }
 

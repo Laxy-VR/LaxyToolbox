@@ -1,19 +1,11 @@
-//! What the app remembers between runs: the last settings, the look, and the
-//! presets people saved.
+//! What the app remembers between runs: how it looks and behaves, and the
+//! presets people saved. The settings of the tools start fresh every time.
 
 use crate::options::{Taken, TextSize};
-use crate::settings::{Settings, patched, to_map};
+use crate::settings::{patched, to_map};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::path::Path;
-
-/// A trim belongs to the files it was made for. Presets do keep these.
-const NOT_KEPT: &[&str] = &[
-    "trim_start", "trim_end", "cut_only", "gif_start", "gif_len", "keep", "gif_keep", "gif_style", "canvas",
-    "img_grade",
-];
-/// The same when these follow the first video.
-const SUITED: &[&str] = &["crf", "preset", "audio"];
 
 /// How the app itself behaves.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -58,7 +50,6 @@ impl Default for Prefs {
 }
 
 pub struct Config {
-    pub settings: Settings,
     pub prefs: Prefs,
     pub presets: Map<String, Value>,
     /// Everything that was in the file. What this version doesn't know is
@@ -90,16 +81,13 @@ impl Config {
             _ => PURPLE,
         };
         let prefs = patched(&Prefs { hue: named, ..Default::default() }, &raw);
-        let mut settings = Settings::default();
-        settings.patch(&kept(raw.clone(), &prefs));
         let mut presets = raw.get("presets").and_then(Value::as_object).cloned().unwrap_or_default();
         presets.retain(|_, preset| preset.is_object());
-        Self { settings, prefs, presets, raw }
+        Self { prefs, presets, raw }
     }
 
     pub fn save(&self, file: &Path) -> std::io::Result<()> {
         let mut map = self.raw.clone();
-        map.extend(kept(self.settings.to_map(), &self.prefs));
         map.extend(to_map(&self.prefs));
         map.insert("presets".into(), json!(self.presets));
         if let Some(folder) = file.parent() {
@@ -115,15 +103,7 @@ impl Config {
     pub fn reset(&mut self) {
         let Prefs { window, panel, .. } = self.prefs;
         self.prefs = Prefs { window, panel, ..Default::default() };
-        self.settings = Settings { tool: self.settings.tool, ..Default::default() };
     }
-}
-
-/// The settings that are remembered until the next time.
-fn kept(mut map: Map<String, Value>, prefs: &Prefs) -> Map<String, Value> {
-    let suited = if prefs.suit { SUITED } else { &[] };
-    map.retain(|key, _| !NOT_KEPT.contains(&key.as_str()) && !suited.contains(&key.as_str()));
-    map
 }
 
 /// The presets that come with the app. A preset only changes what it names.
@@ -145,7 +125,8 @@ pub fn builtin_presets() -> Vec<(&'static str, Map<String, Value>)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::options::{Codec, Goal, Tool};
+    use crate::options::{Codec, Goal};
+    use crate::settings::Settings;
 
     #[test]
     fn a_v1_file_survives_a_round_trip() {
@@ -154,25 +135,19 @@ mod tests {
                         "gpu_ok": {"nvenc": true}, "presets": {"Mine": {"crf": 20}, "bad": 1}});
         std::fs::write(&file, v1.to_string()).unwrap();
         let mut config = Config::load(&file);
-        assert_eq!((config.settings.tool, config.prefs.hue), (Tool::Gif, 202.0));
-        assert_eq!(config.settings.crf, Settings::default().crf, "quality is not remembered");
-        config.settings.tool = Tool::Audio;
+        assert_eq!(config.prefs.hue, 202.0);
         config.prefs.window = Some((1000.0, 700.0));
         config.save(&file).unwrap();
         let raw: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
-        assert_eq!((&raw["geometry"], &raw["tab"]), (&v1["geometry"], &json!("Audio")));
+        assert_eq!((&raw["geometry"], &raw["tab"]), (&v1["geometry"], &v1["tab"]));
         assert_eq!((&raw["gpu_ok"], &raw["presets"]), (&v1["gpu_ok"], &json!({"Mine": {"crf": 20}})));
         assert_eq!((&raw["accent"], &raw["crf"]), (&v1["accent"], &v1["crf"]), "v1 finds its own values back");
         assert_eq!(Config::load(&file).prefs.window, Some((1000.0, 700.0)));
-        // Quality is remembered once it doesn't follow the first video.
-        (config.prefs.suit, config.settings.crf) = (false, 19);
-        config.save(&file).unwrap();
-        assert_eq!(Config::load(&file).settings.crf, 19);
         config.reset();
-        assert_eq!((config.settings.crf, config.settings.tool), (Settings::default().crf, Tool::Audio));
+        assert_eq!(config.prefs.hue, PURPLE);
         assert!(config.presets.contains_key("Mine") && config.prefs.window.is_some());
         std::fs::write(&file, "{ half").unwrap();
-        assert_eq!(Config::load(&file).settings, Settings::default());
+        assert_eq!(Config::load(&file).prefs, Prefs::default());
         std::fs::remove_file(file).unwrap();
     }
 

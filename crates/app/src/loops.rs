@@ -1,19 +1,21 @@
-//! The editor of a loop. It plays the picture and draws what is on it live, so
-//! that can be dragged around. When nothing changes for a moment it makes the
-//! real file, and then that is what plays, with its real size.
+//! The editor of a loop, or of a picture or a video with something on it. It plays
+//! the picture and draws what is on it live, so that can be dragged around. When
+//! nothing changes for a moment it makes the real file, and then that is what
+//! plays, with its real size. Of a video it shows one moment.
 
 use crate::app::App;
 use crate::theme::{Icon, Palette, mono, sans};
-use crate::tools::fitted;
-use crate::widgets::{WHOLE, focus_ring, icon_button};
+use crate::stage::say;
+use crate::tools::{fit_image, fitted};
+use crate::widgets::{WHOLE, Weight, button, focus_ring, icon_button};
 use crate::work::{self, Art, Redo, Subject, Task};
 use eframe::egui::{emath::Rot2, *};
 use laxy_core::convert::Done;
 use laxy_core::errors::explain;
 use laxy_core::gif::Backdrop;
-use laxy_core::layers::{Canvas, Layer, What};
+use laxy_core::layers::{Layer, What};
 use laxy_core::media::Movie;
-use laxy_core::options::{Cover, GifFormat, Tool};
+use laxy_core::options::{Cover, GifFormat, ImgFormat, Tool};
 use laxy_core::run::Failure;
 use laxy_core::settings::Settings;
 use laxy_core::text::human_size;
@@ -66,6 +68,10 @@ pub struct LoopView {
     looks: HashMap<u32, Look>,
     /// A field or a menu had the keys on the last look.
     busy: bool,
+    /// It is a picture, where everything on it always shows.
+    still: bool,
+    /// It is a video, and the bar under it says which moment.
+    film: bool,
     /// The next click picks the color that becomes see-through.
     pub picking: bool,
     /// Give the field of a text the focus.
@@ -83,15 +89,20 @@ impl LoopView {
         self.redo.cancel()
     }
 
-    /// Seconds of loop, once that is known.
+    /// Seconds of loop, or of the whole video, once that is known.
     pub fn seconds(&self) -> Option<f64> {
         self.backdrop.as_ref().map(|(_, about)| about.seconds)
+    }
+
+    /// The moment that it shows of a video.
+    pub fn moment(&self) -> Option<f64> {
+        self.film.then_some(self.at)
     }
 
     /// How many frames the finished file has, once it is up to date.
     #[cfg(test)]
     pub fn frames(&self) -> usize {
-        self.made.as_ref().filter(|_| self.is_current()).map_or(0, |(movie, _)| movie.frames.len())
+        self.made.as_ref().filter(|_| self.is_current()).map_or(0, |(movie, _)| movie.frames())
     }
 
     pub fn is_current(&self) -> bool {
@@ -99,20 +110,20 @@ impl LoopView {
     }
 
     /// The bytes of the finished file, once it is up to date. Loose frames are
-    /// only shown as one.
+    /// only shown as one, and of a video this is only a moment.
     pub fn size(&self) -> Option<u64> {
         let loose = self.redo.recipe.as_ref().is_some_and(|(_, s)| s.gif_format == GifFormat::Frames);
-        self.made.as_ref().filter(|_| self.is_current() && !loose).map(|(_, done)| done.size)
+        self.made.as_ref().filter(|_| self.is_current() && !loose && !self.film).map(|(_, done)| done.size)
     }
 }
 
 /// Where a layer is on the screen.
-struct Placed {
+pub struct Placed {
     /// The point that it is placed by, which it also turns around.
-    pin: Pos2,
+    pub pin: Pos2,
     /// The box around it, before turning.
-    area: Rect,
-    turn: Rot2,
+    pub area: Rect,
+    pub turn: Rot2,
 }
 
 impl Placed {
@@ -169,8 +180,7 @@ fn extent(layer: &Layer, look: Option<&Look>, picture: Vec2) -> Rect {
 fn place(layer: &Layer, look: Option<&Look>, picture: Rect) -> Placed {
     let pin = picture.min + vec2(layer.x as f32, layer.y as f32) * picture.size();
     let area = extent(layer, look, picture.size()).translate(pin.to_vec2());
-    let straight = matches!(&layer.what, What::Cover { how, .. } if *how != Cover::Solid);
-    let turn = if straight { 0.0 } else { layer.turn.to_radians() as f32 };
+    let turn = if layer.blurs() { 0.0 } else { layer.turn.to_radians() as f32 };
     Placed { pin, area, turn: Rot2::from_angle(turn) }
 }
 
@@ -193,7 +203,7 @@ fn blocks(movie: &Movie, frame: usize, [top, down]: [f32; 2], layer: &Layer) -> 
     };
     let count = |side: f64| ((side / block.max(2.0)).ceil() as usize).max(1);
     let (columns, rows) = (count(across), count(down));
-    let pixels = &movie.frames[frame];
+    let pixels = movie.frame(frame);
     let average = |column: usize, row: usize| {
         let mut sum = [0u32; 3];
         // A few points of each block are plenty for a stand-in.
@@ -215,7 +225,7 @@ fn blocks(movie: &Movie, frame: usize, [top, down]: [f32; 2], layer: &Layer) -> 
 }
 
 /// A picture on a box that may be turned.
-fn turned_image(painter: &Painter, texture: TextureId, placed: &Placed, tint: Color32) {
+pub fn turned_image(painter: &Painter, texture: TextureId, placed: &Placed, tint: Color32) {
     let mut mesh = Mesh::with_texture(texture);
     let uv = [pos2(0.0, 0.0), pos2(1.0, 0.0), pos2(1.0, 1.0), pos2(0.0, 1.0)];
     for (pos, uv) in placed.corners().into_iter().zip(uv) {
@@ -241,16 +251,30 @@ pub fn checkers(painter: &Painter, area: Rect) {
 }
 
 impl App {
-    /// Whether the editor is what the window shows.
+    /// Whether the editor is what the window shows. For a picture or a video that
+    /// is only when there is something on it to move.
     pub fn is_editing(&self) -> bool {
-        self.is_staged() && self.settings.tool == Tool::Gif
+        let has_layers = || !self.stage.comparing && self.canvas().is_some_and(|canvas| !canvas.layers.is_empty());
+        self.is_staged() && match self.settings.tool {
+            Tool::Gif => true,
+            Tool::Images => has_layers(),
+            // A cut keeps the picture as it is.
+            Tool::Compress => !self.settings.cut_only && has_layers(),
+            _ => false,
+        }
     }
 
-    /// Make the loop again when something changed.
+    /// Make the loop again when something changed, or this moment of a video.
     fn refresh_loop(&mut self, ctx: &Context) {
-        let task = self.loop_task();
         let settings = work::quiet(&self.settings);
+        let (one, film) = (settings.tool == Tool::Images, settings.tool == Tool::Compress);
+        let task = if film { self.moment_task() } else { self.loop_task() };
+        let looks_around = film && self.stage.is_held();
         let view = self.looping.get_or_insert_default();
+        (view.still, view.film) = (one, film);
+        if film {
+            view.at = self.stage.at;
+        }
         let task = match task {
             Ok(task) => task,
             Err(problem) => {
@@ -264,14 +288,19 @@ impl App {
             view.problem = None;
         }
         // A layer on its way somewhere else can be anywhere until it is let go.
-        let Some(cancel) = view.redo.due(ctx, recipe, view.drag.is_some()) else { return };
+        let Some(cancel) = view.redo.due(ctx, recipe, view.drag.is_some() || looks_around) else { return };
+        if self.fonts.is_empty() {
+            work::list_fonts(self.mail.clone());
+        }
         let Some((mut task, mut settings)) = view.redo.recipe.clone() else { return };
         let run = view.redo.run;
 
         // Layers are drawn on top of it, and how it is stored doesn't show.
-        let bare = Canvas { layers: Vec::new(), ..task.canvas.clone() };
         let plain = Settings::default();
-        let under = (Task { canvas: bare, ..task.clone() }, Settings {
+        let under = (task.bare(), Settings {
+            img_quality: plain.img_quality,
+            img_max: plain.img_max,
+            img_strip: plain.img_strip,
             gif_format: if settings.gif_format == GifFormat::Mp4 { GifFormat::Mp4 } else { GifFormat::Gif },
             gif_max: plain.gif_max,
             gif_quality: plain.gif_quality,
@@ -284,6 +313,12 @@ impl App {
         view.under = Some(under);
 
         let ext = match settings.gif_format {
+            _ if one => match settings.img_format {
+                ImgFormat::Webp => "webp",
+                ImgFormat::Avif => "avif",
+                ImgFormat::Jpeg => "jpg",
+                ImgFormat::Png => "png",
+            },
             GifFormat::Gif => "gif",
             GifFormat::Webp => "webp",
             GifFormat::Mp4 => "mp4",
@@ -301,12 +336,12 @@ impl App {
     }
 
     pub fn backdrop_ready(&mut self, run: u64, movie: Movie, about: Backdrop) {
-        let Some(view) = self.looping.as_mut().filter(|view| view.redo.run == run) else { return };
+        let Some(view) = self.looping.as_mut().filter(|view| view.redo.is_on(run)) else { return };
         (view.backdrop, view.stale, view.shown) = (Some((movie, about)), false, None);
     }
 
     pub fn loop_ready(&mut self, run: u64, result: Result<(Movie, Done), Failure>) {
-        let Some(view) = self.looping.as_mut().filter(|view| view.redo.run == run) else { return };
+        let Some(view) = self.looping.as_mut().filter(|view| view.redo.is_on(run)) else { return };
         match result {
             Ok(made) => {
                 (view.made, view.shown, view.problem) = (Some(made), None, None);
@@ -354,20 +389,46 @@ impl App {
     }
 
     pub fn loop_editor(&mut self, ui: &mut Ui) {
+        let space = ui.available_rect_before_wrap();
+        let one = self.settings.tool == Tool::Images;
+        let stage = Rect::from_min_max(space.min, space.max - vec2(0.0, if one { 40.0 } else { 70.0 }));
+        ui.painter().rect_filled(stage, 10.0, Palette::of(ui.ctx()).surface);
+        let span = self.edit_layers(ui, stage, None);
+        let under = Rect::from_min_max(pos2(space.left(), stage.bottom() + 6.0), space.max);
+        if one {
+            let row = UiBuilder::new().max_rect(under).layout(Layout::right_to_left(Align::Center));
+            ui.scope_builder(row, |ui| self.editor_row(ui, ""));
+        } else if let Some(view) = &mut self.looping {
+            view.timeline(ui, under, span);
+        }
+        ui.allocate_rect(space, Sense::hover());
+    }
+
+    /// Back to the original next to the result, and what comes out.
+    pub fn editor_row(&mut self, ui: &mut Ui, before: &str) {
+        let tip = "The original and the result next to each other.";
+        if button(ui, None, "Compare", Weight::Normal).on_hover_text(tip).clicked() {
+            (self.stage.comparing, self.layer) = (true, None);
+        }
+        let p = Palette::of(ui.ctx());
+        if let Some((text, color)) = self.looping.as_ref().and_then(|view| view.facts(&p)) {
+            say(ui, &format!("{before}{text}"), color);
+        }
+    }
+
+    /// The picture with everything on it, to move that around. `raw` is a frame to
+    /// show until the finished one is in. Gives when the selected layer shows.
+    pub fn edit_layers(&mut self, ui: &mut Ui, stage: Rect, raw: Option<TextureHandle>) -> Option<(f64, Option<f64>)> {
         let ctx = ui.ctx().clone();
         self.refresh_loop(&ctx);
         self.refresh_looks();
-        let p = Palette::of(&ctx);
-        let space = ui.available_rect_before_wrap();
-        let stage = Rect::from_min_max(space.min, space.max - vec2(0.0, 70.0));
-        ui.painter().rect_filled(stage, 10.0, p.surface);
-
+        let mut span = None;
         let mut layers = self.canvas().map(|canvas| canvas.layers.clone()).unwrap_or_default();
         let before = layers.clone();
         let mut selected = self.layer.filter(|id| layers.iter().any(|layer| layer.id == *id));
         if let Some(view) = &mut self.looping {
             view.tick(&ctx);
-            let picture = view.paint(ui, stage, &layers);
+            let picture = view.paint(ui, stage, &layers, raw);
             if view.picking {
                 if let Some(color) = view.pick_color(ui, stage) {
                     self.settings.gif_style.clear_color = color;
@@ -377,16 +438,15 @@ impl App {
                 view.handle(ui, stage, picture, &mut layers, &mut selected);
             }
             view.keys(ui, picture, &mut layers, &mut selected);
-            let span = layers.iter().find(|l| Some(l.id) == selected).map(|l| (l.from, l.to));
-            view.timeline(ui, Rect::from_min_max(pos2(space.left(), stage.bottom() + 6.0), space.max), span);
+            span = layers.iter().find(|l| Some(l.id) == selected).map(|l| (l.from, l.to));
         }
-        ui.allocate_rect(space, Sense::hover());
         self.layer = selected;
         if layers != before
             && let Some(canvas) = self.canvas_mut()
         {
             canvas.layers = layers;
         }
+        span
     }
 }
 
@@ -394,10 +454,10 @@ impl LoopView {
     /// Move the time along.
     fn tick(&mut self, ctx: &Context) {
         let now = ctx.input(|i| i.time);
-        let Some((movie, _)) = &self.backdrop else { return };
-        let all = movie.frames.len() as f64 / movie.fps;
+        let Some((movie, _)) = self.backdrop.as_ref().filter(|_| !self.film) else { return };
+        let all = movie.frames() as f64 / movie.fps;
         // Nobody sees it in a window that is put away.
-        if !self.paused && !ctx.input(|i| i.viewport().minimized.unwrap_or(false)) {
+        if !self.paused && !self.still && !ctx.input(|i| i.viewport().minimized.unwrap_or(false)) {
             self.at = (self.at + now - self.then) % all;
             ctx.request_repaint_after_secs((1.0 / movie.fps - self.at % (1.0 / movie.fps)) as f32);
         }
@@ -405,12 +465,16 @@ impl LoopView {
     }
 
     /// Draw the frame of this moment, and give the part that layers are placed on.
-    fn paint(&mut self, ui: &Ui, stage: Rect, layers: &[Layer]) -> Option<Rect> {
+    fn paint(&mut self, ui: &Ui, stage: Rect, layers: &[Layer], raw: Option<TextureHandle>) -> Option<Rect> {
         let p = Palette::of(ui.ctx());
         let current = self.is_current() && !self.picking;
         #[cfg(test)]
         let current = current && !self.live;
         let Some((under, about)) = &self.backdrop else {
+            if let Some(raw) = raw.filter(|_| self.problem.is_none()) {
+                fit_image(ui.painter(), stage.shrink(28.0), &raw, 0.0);
+                return None;
+            }
             let text = self.problem.clone().unwrap_or_else(|| "One moment…".into());
             let galley = ui.painter().layout(text, sans(14.0), p.ink_2, stage.width() - 60.0);
             ui.painter().galley(stage.center() - galley.size() / 2.0, galley, p.ink_2);
@@ -418,9 +482,9 @@ impl LoopView {
         };
         let made = self.made.as_ref().filter(|_| current).map(|(movie, _)| movie);
         let movie = made.unwrap_or(under);
-        let frame = ((self.at * movie.fps) as usize).min(movie.frames.len() - 1);
+        let frame = ((self.at * movie.fps) as usize).min(movie.frames() - 1);
         let pixels = |movie: &Movie| {
-            ColorImage::from_rgba_unmultiplied([movie.width, movie.height], &movie.frames[frame])
+            ColorImage::from_rgba_unmultiplied([movie.width, movie.height], movie.frame(frame))
         };
         if self.shown != Some((made.is_some(), frame)) {
             self.shown = Some((made.is_some(), frame));
@@ -431,11 +495,19 @@ impl LoopView {
         }
         let texture = self.texture.as_ref()?;
         let area = area_of(about, stage);
-        if movie.frames[0].as_chunks::<4>().0.iter().any(|pixel| pixel[3] < 255) {
+        if movie.clear {
             checkers(ui.painter(), area);
         }
-        let tint = Color32::WHITE.gamma_multiply(if self.stale { 0.55 } else { 1.0 });
-        ui.painter().image(texture.id(), area, WHOLE, tint);
+        // While looking around in a video, a frame of the file itself will do, as
+        // long as it has the same shape.
+        let alike = |raw: &TextureHandle| (raw.aspect_ratio() - area.aspect_ratio()).abs() < 0.02;
+        match raw.filter(|raw| self.stale && alike(raw)) {
+            Some(raw) => ui.painter().image(raw.id(), area, WHOLE, Color32::WHITE),
+            None => {
+                let tint = Color32::WHITE.gamma_multiply(if self.stale { 0.55 } else { 1.0 });
+                ui.painter().image(texture.id(), area, WHOLE, tint)
+            }
+        };
         let [bar, below] = about.bars.map(|bar| bar as f32 / about.whole().1 as f32);
         let picture = Rect::from_min_max(
             area.min + vec2(0.0, bar * area.height()),
@@ -449,7 +521,8 @@ impl LoopView {
 
         // Not made yet, so the layers are still ours to draw.
         let painter = ui.painter().with_clip_rect(picture.intersect(ui.clip_rect()));
-        for layer in layers.iter().filter(|layer| layer.shows_at(self.at.min(about.seconds - 0.001))) {
+        let now = self.at.min(about.seconds - 0.001);
+        for layer in layers.iter().filter(|layer| self.still || layer.shows_at(now)) {
             let placed = place(layer, self.looks.get(&layer.id), picture);
             let see = Color32::WHITE.gamma_multiply(layer.opacity as f32);
             match &layer.what {
@@ -459,7 +532,7 @@ impl LoopView {
                 }
                 What::Cover { how, .. } => {
                     let rows = [bar, 1.0 - bar - below].map(|part| part * under.height as f32);
-                    let Some(image) = blocks(under, frame.min(under.frames.len() - 1), rows, layer) else { continue };
+                    let Some(image) = blocks(under, frame.min(under.frames() - 1), rows, layer) else { continue };
                     let how = if *how == Cover::Blur { TextureOptions::LINEAR } else { TextureOptions::NEAREST };
                     let texture = ui.ctx().load_texture("cover", image, how);
                     painter.image(texture.id(), placed.area.intersect(picture), WHOLE, Color32::WHITE);
@@ -467,7 +540,8 @@ impl LoopView {
                 _ => {
                     let look = self.looks.get_mut(&layer.id).and_then(|look| look.art.as_mut());
                     let Some((art, texture, shown)) = look else { continue };
-                    let frame = ((self.at - layer.from) * art.fps) as usize % art.frames.len();
+                    let since = if self.still { 0.0 } else { self.at - layer.from };
+                    let frame = (since * art.fps) as usize % art.frames.len();
                     if frame != *shown {
                         *shown = frame;
                         texture.set(art.frames[frame].clone(), TextureOptions::LINEAR);
@@ -486,10 +560,11 @@ impl LoopView {
         // The list next to it is there for the keyboard, so it never takes the focus.
         let response = ui.interact(stage, ui.scope_id().with("stage"), Sense::CLICK | Sense::DRAG);
         let seconds = self.backdrop.as_ref().map_or(0.0, |(_, about)| about.seconds);
-        let now = self.at.min(seconds - 0.001);
+        let (now, still) = (self.at.min(seconds - 0.001), self.still);
+        let shows = |layer: &Layer| still || layer.shows_at(now);
         let looks = &self.looks;
         let placed = |layer: &Layer| place(layer, looks.get(&layer.id), picture);
-        let turns = |layer: &Layer| !matches!(&layer.what, What::Cover { how, .. } if *how != Cover::Solid);
+        let turns = |layer: &Layer| !layer.blurs();
         // The handles of the selected one come first, then what is in front.
         let under = |layers: &[Layer], at: Pos2| {
             let mine = layers.iter().find(|l| Some(l.id) == *selected);
@@ -502,7 +577,7 @@ impl LoopView {
                     return Some((layer.id, Grip::Size));
                 }
             }
-            let seen = |l: &&Layer| (l.shows_at(now) || Some(l.id) == *selected) && placed(l).contains(at);
+            let seen = |l: &&Layer| (shows(l) || Some(l.id) == *selected) && placed(l).contains(at);
             layers.iter().rev().find(seen).map(|layer| (layer.id, Grip::Move))
         };
         let hit = response.hover_pos().and_then(|at| under(layers, at));
@@ -588,7 +663,7 @@ impl LoopView {
             let spot = place(layer, looks.get(&layer.id), picture);
             let [a, b, c, d] = spot.corners();
             let line = Stroke::new(1.5, p.accent_ink);
-            if layer.shows_at(now) {
+            if shows(layer) {
                 ui.painter().line(vec![a, b, c, d, a], line);
             } else {
                 ui.painter().extend(Shape::dashed_line(&[a, b, c, d, a], line, 5.0, 4.0));
@@ -621,7 +696,7 @@ impl LoopView {
             return;
         }
         let pressed = |key: Key| ui.input(|i| i.key_pressed(key));
-        if pressed(Key::Space) {
+        if pressed(Key::Space) && !self.still && !self.film {
             self.paused = !self.paused;
         }
         if pressed(Key::Escape) {
@@ -661,15 +736,15 @@ impl LoopView {
             return None;
         }
         let (x, y) = ((part.x * movie.width as f32) as usize, (part.y * movie.height as f32) as usize);
-        let frame = ((self.at * movie.fps) as usize).min(movie.frames.len() - 1);
-        movie.frames[frame][(y * movie.width + x) * 4..].first_chunk::<3>().copied()
+        let frame = ((self.at * movie.fps) as usize).min(movie.frames() - 1);
+        movie.frame(frame)[(y * movie.width + x) * 4..].first_chunk::<3>().copied()
     }
 
     /// Play and pause, where it is, and what comes out.
     fn timeline(&mut self, ui: &mut Ui, area: Rect, span: Option<(f64, Option<f64>)>) {
         let p = Palette::of(ui.ctx());
-        let Some((movie, about)) = &self.backdrop else { return };
-        let all = movie.frames.len() as f64 / movie.fps;
+        let Some((movie, _)) = &self.backdrop else { return };
+        let all = movie.frames() as f64 / movie.fps;
         let line = Rect::from_min_size(area.min, vec2(area.width(), 32.0));
         ui.scope_builder(UiBuilder::new().max_rect(line).layout(Layout::left_to_right(Align::Center)), |ui| {
             let (icon, name) = if self.paused { (Icon::Play, "Play (Space)") } else { (Icon::Pause, "Pause (Space)") };
@@ -706,8 +781,18 @@ impl LoopView {
         });
 
         let at = pos2(area.left() + 8.0, line.bottom() + 14.0);
-        let (w, h) = about.whole();
-        let (mut text, mut color) = (format!("{w}×{h}  ·  {} frames", movie.frames.len()), p.ink_2);
+        let Some((text, color)) = self.facts(&p) else { return };
+        let galley = ui.painter().layout(text, mono(12.5), color, area.width() - 16.0);
+        ui.painter().galley(at - vec2(0.0, 8.0), galley, color);
+    }
+
+    /// One line about what comes out.
+    fn facts(&self, p: &Palette) -> Option<(String, Color32)> {
+        let (movie, about) = self.backdrop.as_ref()?;
+        let shape = |(w, h): (u32, u32), frames: usize| {
+            if self.still || self.film { format!("{w}×{h}") } else { format!("{w}×{h}  ·  {frames} frames") }
+        };
+        let (mut text, mut color) = (shape(about.whole(), movie.frames()), p.ink_2);
         if let Some(problem) = &self.problem {
             (text, color) = (problem.clone(), p.crit);
         } else if self.picking {
@@ -716,7 +801,7 @@ impl LoopView {
             text = format!("{text}  ·  making it…");
         } else if let Some((movie, done)) = &self.made {
             // A tight limit can have made it smaller than was asked.
-            text = format!("{}×{}  ·  {} frames", movie.size.0, movie.size.1, movie.frames.len());
+            text = shape(movie.size, movie.frames());
             if let Some(size) = self.size() {
                 text = format!("{}  ·  {text}", human_size(size));
             }
@@ -724,7 +809,6 @@ impl LoopView {
                 (text, color) = (format!("{text}  ·  still over the limit"), p.warn);
             }
         }
-        let galley = ui.painter().layout(text, mono(12.5), color, area.width() - 16.0);
-        ui.painter().galley(at - vec2(0.0, 8.0), galley, color);
+        Some((text, color))
     }
 }

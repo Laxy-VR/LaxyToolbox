@@ -1,10 +1,10 @@
-//! Loops: GIF, WebP, APNG, MP4 and loose frames, with everything on them.
+//! Loops: GIF, WebP, APNG, MP4 and loose frames, with everything on them. And
+//! pictures, which are made as a loop of one frame.
 
-use crate::estimate::{blend, gif_output_dims, gif_output_duration, loop_fps, seam};
+use crate::estimate::{blend, gif_output_dims, gif_output_duration, image_output_dims, loop_fps, seam, turned};
 use crate::gifenc;
 use crate::grade::keep_clear;
-use crate::layers::{Layer, Script, What, Words, draw_text, frame_files};
-use crate::media::{Info, probe};
+use crate::layers::{Painting, Script, Surface, Words, draw_text, frame_files, hex, stream};
 use crate::options::*;
 use crate::plan::{Args, Attempt, CropBox, Plan, Source, Stage, TONEMAP, Take, is_mixed, pieces};
 use crate::settings::{GifStyle, Settings};
@@ -40,8 +40,11 @@ const TYPED_SQUEEZES: [(usize, f64, f64); 7] = [
 
 /// The clip of one file, kept inside it.
 fn clip_of<'a>(src: &'a Source<'a>, s: &Settings) -> Result<Take<'a>, String> {
+    if s.tool == Tool::Images {
+        return Ok(Take { src, range: None, seconds: 1.0, crop: src.crop, painting: Painting::default() });
+    }
     if src.info.still {
-        return Ok(Take { src, range: None, seconds: s.still_seconds()?, crop: src.crop });
+        return Ok(Take { src, range: None, seconds: s.still_seconds()?, crop: src.crop, painting: Painting::default() });
     }
     let (mut start, mut length) = src.clip;
     if src.info.duration > 0.0 {
@@ -51,7 +54,7 @@ fn clip_of<'a>(src: &'a Source<'a>, s: &Settings) -> Result<Take<'a>, String> {
     if length <= 0.0 {
         return Err("clip start is past the end of this file".into());
     }
-    Ok(Take { src, range: Some((start, length)), seconds: length, crop: src.crop })
+    Ok(Take { src, range: Some((start, length)), seconds: length, crop: src.crop, painting: Painting::default() })
 }
 
 /// What stays the same however hard a loop is squeezed.
@@ -59,9 +62,7 @@ struct Loop<'a> {
     s: &'a Settings,
     takes: Vec<Take<'a>>,
     scratch: &'a Path,
-    layers: Vec<&'a Layer>,
-    /// What the pictures among those layers are, by the id of the layer.
-    pictures: Vec<(u32, Info)>,
+    painting: Painting<'a>,
     /// What is written above and below it.
     captions: [Option<Words>; 2],
     fps: u32,
@@ -73,8 +74,10 @@ struct Loop<'a> {
     /// Without the bars of the captions, and the height of those next to the width.
     size: (u32, u32),
     bars: [f64; 2],
-    /// The size that the letters of the captions are made for.
+    /// The size that the letters of the captions are made for, and how low their
+    /// ink is in a line: that has room for letters above and below.
     letters: (u32, u32),
+    low: [f64; 2],
 }
 
 pub(crate) fn gif(src: &Source, s: &Settings, output: &Path, scratch: &Path) -> Result<Plan, String> {
@@ -136,23 +139,46 @@ impl Backdrop {
 
 /// The command for a loop without its layers, not larger than a window.
 pub(crate) fn backdrop(src: &Source, s: &Settings, output: &Path, scratch: &Path) -> Result<(Stage, Backdrop), String> {
-    const LARGE: f64 = 960.0;
-    let film = Loop { layers: Vec::new(), pictures: Vec::new(), ..Loop::new(src, s, scratch)? };
-    let shrink = (LARGE / f64::from(film.size.0.max(film.size.1))).min(1.0);
+    let one = s.tool == Tool::Images;
+    let s = &if one { as_loop(s) } else { s.clone() };
+    let large = if one { 2048.0 } else { 960.0 };
+    let film = Loop { painting: Painting::default(), ..Loop::new(src, s, scratch)? };
+    let shrink = (large / f64::from(film.size.0.max(film.size.1))).min(1.0);
     let (args, graph) = film.graph(Squeeze { level: 0, shrink, frames: 1.0 })?;
     let args = args.add(["-filter_complex", &graph, "-c:v", "ffv1", "-pix_fmt", "bgra", "-an"]);
+    let args = if one { args.add(["-frames:v", "1"]) } else { args };
     let pause = s.gif_style.pause;
     let about = Backdrop { seconds: film.seconds, pause, fps: film.fps, size: film.size, bars: film.bar_heights(film.size) };
     Ok((args.write(output, film.seconds + pause), about))
 }
 
-/// `[0:v:0]`, or the group that holds the tiles of an iPhone photo.
-fn stream(input: usize, info: &Info) -> String {
-    info.tile_group.map_or(format!("[{input}:v:0]"), |group| format!("[{input}:g:{group}]"))
+/// The settings of a picture, for a loop of one frame.
+fn as_loop(s: &Settings) -> Settings {
+    Settings {
+        // This one can be clear, and doesn't need even sides.
+        gif_format: GifFormat::Apng,
+        gif_fit: s.img_fit,
+        gif_speed: GifSpeed::X1,
+        gif_direction: GifDirection::Forward,
+        gif_dedupe: false,
+        gif_style: GifStyle {
+            grade: s.img_grade.clone(),
+            rotate: s.img_rotate,
+            corners: s.img_corners,
+            border: s.img_border,
+            border_color: s.img_border_color,
+            ..Default::default()
+        },
+        ..s.clone()
+    }
 }
 
-fn hex([r, g, b]: [u8; 3]) -> String {
-    format!("0x{r:02X}{g:02X}{b:02X}")
+/// Ways to make a picture: each has a quality, in the numbers of its format, and
+/// how much of the size stays.
+pub(crate) fn image(src: &Source, s: &Settings, output: &Path, scratch: &Path, tries: &[(u32, f64)]) -> Result<Vec<Stage>, String> {
+    let s = &as_loop(s);
+    let film = Loop::new(src, s, scratch)?;
+    tries.iter().map(|&(q, shrink)| film.image(output, q, shrink)).collect()
 }
 
 impl<'a> Loop<'a> {
@@ -165,19 +191,13 @@ impl<'a> Loop<'a> {
             return Err("a seamless loop needs at least a second".into());
         }
         let first = &takes[0];
-        let (w, h) = first.crop.map_or((first.src.info.width, first.src.info.height), |c| (c.w, c.h));
-        let (w, h) = gif_output_dims(w, h, s);
-        let size = if s.gif_format == GifFormat::Mp4 { (w / 2 * 2, h / 2 * 2) } else { (w.max(1), h.max(1)) };
-        let layers: Vec<_> = src.canvas.layers.iter().filter(|layer| !layer.is_empty()).collect();
-        let mut pictures = Vec::new();
-        for layer in &layers {
-            if let What::Picture { path, .. } = &layer.what {
-                let info = probe(path).ok().filter(|info| info.width > 0 && info.height > 0);
-                let name = path.file_name().unwrap_or_default().to_string_lossy();
-                let info = info.ok_or_else(|| format!("the picture {name} on it can't be read anymore"))?;
-                pictures.push((layer.id, info));
-            }
-        }
+        let shape = first.src.info.shape(first.crop);
+        let one = s.tool == Tool::Images;
+        let (w, h) = if one { image_output_dims(shape, s) } else { gif_output_dims(shape, s) };
+        // AVIF is written as 4:2:0 too, which needs even sides.
+        let even = if one { s.img_format == ImgFormat::Avif } else { s.gif_format == GifFormat::Mp4 };
+        let size = if even { (w / 2 * 2, h / 2 * 2) } else { (w.max(1), h.max(1)) };
+        let painting = Painting::new(src.canvas)?;
         let captions = [&src.canvas.caption, &src.canvas.below].map(|text| {
             (!text.trim().is_empty()).then(|| Words {
                 text: text.clone(),
@@ -188,19 +208,20 @@ impl<'a> Loop<'a> {
             })
         });
         let letters = size;
-        let bars = [0, 1].map(|n| {
-            let text = captions[n].as_ref().and_then(|words| draw_text(words, size, scratch));
-            text.map_or(0.0, |text| text.height as f64 / text.scale / f64::from(size.0) + 0.06)
+        let drawn = [0, 1].map(|n| captions[n].as_ref().and_then(|words| draw_text(words, size, scratch)));
+        let bars = drawn.each_ref().map(|text| {
+            text.as_ref().map_or(0.0, |text| text.height as f64 / text.scale / f64::from(size.0) + 0.06)
         });
+        let low = drawn.map(|text| text.map_or(0.0, |text| text.offset.1));
         let fps = loop_fps(first.src.info, s);
         let seconds = gif_output_duration(length, s);
         let mut film =
-            Self { s, takes, scratch, layers, pictures, captions, fps, blend, length, seconds, size, bars, letters };
+            Self { s, takes, scratch, painting, captions, fps, blend, length, seconds, size, bars, letters, low };
         if film.is_exact() {
             // An emote is 128 pixels high with its caption, not without it.
             let bar = film.bar_heights(size).iter().sum::<u32>();
             if bar * 2 > size.1 {
-                return Err("that caption is too long for a loop of this size".into());
+                return Err("that caption is too long for this size".into());
             }
             film.size.1 -= bar;
         }
@@ -209,7 +230,13 @@ impl<'a> Loop<'a> {
 
     /// Whether both sides were asked for.
     fn is_exact(&self) -> bool {
-        matches!(self.s.gif_custom(), (Some(_), Some(_)))
+        let typed = if self.one() { self.s.img_custom() } else { self.s.gif_custom() };
+        matches!(typed, (Some(_), Some(_)))
+    }
+
+    /// Whether this is a picture, and not a loop.
+    fn one(&self) -> bool {
+        self.s.tool == Tool::Images
     }
 
     fn mp4(&self) -> bool {
@@ -238,7 +265,22 @@ impl<'a> Loop<'a> {
         if info.is_hdr() {
             chain.push(TONEMAP.into());
         }
+        if self.one() && s.img_denoise > 0.0 {
+            // It works up to about twice this much noise, and leaves more alone.
+            let clean = format!("nlmeans=s={:.2}:p=5:r=7", 1.0 + 19.0 * s.img_denoise.min(1.0).powi(2));
+            chain.push(if info.may_be_transparent() { keep_clear(&clean, false) } else { clean });
+        }
         chain.extend(s.gif_style.rotate.filter().map(Into::into));
+        if self.one() {
+            let (w, h) = self.size;
+            if shaped {
+                chain.push(self.fit());
+            } else if self.size != turned(info.shape(take.crop), s.img_rotate) {
+                chain.push(format!("scale={w}:{h}:flags=lanczos"));
+            }
+            // What comes next starts with a comma.
+            return if chain.is_empty() { "null".into() } else { chain.join(",") };
+        }
         let mut time = Vec::new();
         if info.still {
             // One frame that repeats, 25 times a second.
@@ -299,7 +341,7 @@ impl<'a> Loop<'a> {
         let source = |i: usize, take: &Take| stream(i, take.src.info);
         if let [take] = self.takes.as_slice() {
             // With more than one input it has to be said which one this is.
-            let plain = take.src.info.tile_group.is_none() && self.pictures.is_empty();
+            let plain = take.src.info.tile_group.is_none() && self.painting.pictures() == 0;
             let label = if plain && !self.has_frame() { String::new() } else { source(0, take) };
             return label + &self.piece(take, fps, shaped, mixed);
         }
@@ -340,7 +382,7 @@ impl<'a> Loop<'a> {
 
     /// Nothing on it and nothing done to it.
     fn is_plain(&self) -> bool {
-        self.layers.is_empty() && self.captions == [None, None] && self.s.gif_style == GifStyle::default()
+        self.painting.is_empty() && self.captions == [None, None] && self.s.gif_style == GifStyle::default()
     }
 
     /// The colors, and what becomes see-through.
@@ -360,85 +402,6 @@ impl<'a> Loop<'a> {
         }
         let chain = chain.join(",");
         Ok(format!(",{}", if transparent { keep_clear(&chain, clear) } else { chain }))
-    }
-
-    /// One layer on top of what is there. `input` is the next free one.
-    fn layer(&self, n: usize, layer: &Layer, (w, h): (u32, u32), input: usize) -> Result<String, String> {
-        let (w, h) = (f64::from(w), f64::from(h));
-        let when = match layer.to {
-            None if layer.from <= 0.0 => String::new(),
-            None => format!(":enable='gte(t,{:.3})'", layer.from),
-            Some(to) => format!(":enable='gte(t,{:.3})*lt(t,{to:.3})'", layer.from),
-        };
-        let see = match layer.opacity {
-            1.0.. => String::new(),
-            part => format!(",colorchannelmixer=aa={:.3}", part.max(0.0)),
-        };
-        let turned = if layer.turn == 0.0 { String::new() } else {
-            let angle = layer.turn.to_radians();
-            format!(",rotate={angle:.5}:ow=rotw({angle:.5}):oh=roth({angle:.5}):c=none")
-        };
-        let center = format!("x={:.2}-w/2:y={:.2}-h/2:format=auto", layer.x * w, layer.y * h);
-        Ok(match &layer.what {
-            What::Text(words) => {
-                let size = (f64::from(self.size.0), f64::from(self.size.1));
-                let script = Script {
-                    words,
-                    surface: size,
-                    picture: size,
-                    at: (layer.x * size.0, layer.y * size.1),
-                    turn: layer.turn,
-                    opacity: layer.opacity,
-                    time: (layer.from, layer.to),
-                };
-                let draw = script.write(self.scratch, &format!("text{n}.ass")).map_err(|e| e.to_string())?;
-                format!(",{draw}")
-            }
-            What::Picture { width, .. } => {
-                let info = self.pictures.iter().find(|(id, _)| *id == layer.id).map(|(_, info)| info);
-                let info = info.ok_or("a picture on it is missing")?;
-                let across = (width * w).max(1.0);
-                let down = (across * f64::from(info.height) / f64::from(info.width)).max(1.0);
-                // A moving one starts when it appears, and ends with the loop.
-                let (start, end) = if info.still {
-                    (String::new(), "")
-                } else {
-                    (format!(",setpts=PTS-STARTPTS+{:.3}/TB", layer.from), ":shortest=1")
-                };
-                format!(
-                    "[l{n}];{}format=rgba,scale={across:.0}:{down:.0}:flags=lanczos{turned}{see}{start}[p{n}];\
-                     [l{n}][p{n}]overlay={center}{end}{when}",
-                    stream(input, info)
-                )
-            }
-            What::Cover { how: Cover::Solid, width, height, color, .. } => {
-                let (across, down) = ((width * w).max(1.0), (height * h).max(1.0));
-                format!(
-                    "[l{n}];color=c={}:s={across:.0}x{down:.0}:r=25:d=0.04,format=rgba{turned}{see}[p{n}];\
-                     [l{n}][p{n}]overlay={center}{when}",
-                    hex(*color)
-                )
-            }
-            What::Cover { how, width, height, strength, .. } => {
-                // Kept inside the picture: there is nothing to blur outside it.
-                let span = |middle: f64, part: f64, all: f64| {
-                    let from = ((middle - part / 2.0) * all).round().clamp(0.0, all - 2.0);
-                    let to = ((middle + part / 2.0) * all).round().clamp(from + 2.0, all);
-                    (from, to - from)
-                };
-                let ((x, across), (y, down)) = (span(layer.x, *width, w), span(layer.y, *height, h));
-                let filter = if *how == Cover::Blur {
-                    format!("gblur=sigma={:.2}", (across.min(down) * (0.03 + 0.2 * strength)).max(1.0))
-                } else {
-                    let block = (across.max(down) * (0.04 + 0.2 * strength)).round().max(2.0);
-                    format!("pixelize=w={block}:h={block}")
-                };
-                format!(
-                    ",split[l{n}][m{n}];[m{n}]crop={across}:{down}:{x}:{y},{filter}[p{n}];\
-                     [l{n}][p{n}]overlay=x={x}:y={y}:format=auto{when}"
-                )
-            }
-        })
     }
 
     fn rate(&self, squeeze: Squeeze) -> u32 {
@@ -499,17 +462,12 @@ impl<'a> Loop<'a> {
             GifDirection::Reverse => graph += ",reverse",
             GifDirection::Boomerang => graph += ",split[f][b];[b]reverse[r];[f][r]concat=n=2:v=1",
         }
-        let mut input = self.takes.len();
-        for (n, layer) in self.layers.iter().enumerate() {
-            // The seam above uses l0 to l3.
-            graph += &self.layer(n + 10, layer, (w, h), input)?;
-            if let What::Picture { path, .. } = &layer.what {
-                let moves = self.pictures.iter().any(|(id, info)| *id == layer.id && !info.still);
-                args = if moves { args.add(["-stream_loop", "-1"]) } else { args };
-                args = args.and_input(path, None);
-                input += 1;
-            }
-        }
+        let on = Surface {
+            size: (w, h), letters: self.size, start: (!self.one()).then_some(0.0), pixels: "auto", scratch: self.scratch,
+        };
+        graph += &self.painting.filters(&on, self.takes.len(), "x")?;
+        args = self.painting.inputs(args);
+        let input = self.takes.len() + self.painting.pictures();
         let fade = |seconds: f64| seconds.clamp(0.0, self.seconds / 2.0);
         if style.fade_in > 0.0 {
             graph += &format!(",fade=t=in:st=0:d={:.3}", fade(style.fade_in));
@@ -546,19 +504,17 @@ impl<'a> Loop<'a> {
         let middles = [bars[0] / 2.0, bars[0] + down + bars[1] / 2.0];
         for (n, words) in self.captions.iter().enumerate() {
             let Some(words) = words else { continue };
-            // Lines have room for letters above and below, so the ink is a bit low.
-            let offset = draw_text(words, self.letters, self.scratch).map_or(0.0, |text| text.offset.1);
             let script = Script {
                 words,
                 surface: (across, down + bars[0] + bars[1]),
                 picture: (f64::from(self.letters.0), f64::from(self.letters.1)),
-                at: (across / 2.0, middles[n] - offset),
+                at: (across / 2.0, middles[n] - self.low[n]),
                 turn: 0.0,
                 opacity: 1.0,
                 time: (0.0, None),
             };
-            let draw = script.write(self.scratch, &format!("caption{n}.ass")).map_err(|e| e.to_string())?;
-            graph += &format!(",{draw}");
+            let draw = script.write(self.scratch).map_err(|e| e.to_string())?;
+            graph += &format!(",{draw}:alpha=1");
         }
         if dedupe && !plain {
             // Not sooner: a layer can move while the picture under it is still.
@@ -567,7 +523,43 @@ impl<'a> Loop<'a> {
         if style.pause > 0.0 {
             graph += &format!(",tpad=stop_mode=clone:stop_duration={:.3}", style.pause);
         }
+        if self.one() {
+            let clear = self.is_transparent(shaped) || style.corners > 0.0;
+            if clear && matches!(s.img_format, ImgFormat::Jpeg | ImgFormat::Avif) {
+                // ffmpeg would put the picture on black.
+                graph += ",format=rgba,split[pic][bg];[bg]lutrgb=r=255:g=255:b=255:a=255[white];\
+                          [white][pic]overlay=format=auto";
+            } else if !clear && !plain {
+                graph += ",format=rgb24";
+            }
+        }
         Ok((args, graph))
+    }
+
+    fn image(&self, output: &Path, q: u32, shrink: f64) -> Result<Stage, String> {
+        let s = self.s;
+        let (args, mut graph) = self.graph(Squeeze { level: 0, shrink, frames: 1.0 })?;
+        if s.img_strip {
+            // Without this a PNG keeps the EXIF, with the place in it. This ffmpeg
+            // has no name for 31 yet, and a test looks after the number.
+            graph += ",sidedata=mode=delete:type=31";
+        }
+        let args = args.add(["-filter_complex", &graph]);
+        let q = q.to_string();
+        let args = match s.img_format {
+            // Without -f or -update a % in the name is read as a place for a number.
+            ImgFormat::Webp => args.add(["-c:v", "libwebp", "-quality", &q, "-f", "webp"]),
+            // At its usual speed of 1 it takes ten times as long, for the same
+            // size and quality.
+            ImgFormat::Avif => args.add([
+                "-c:v", "libaom-av1", "-crf", &q, "-b:v", "0", "-still-picture", "1", "-pix_fmt",
+                "yuv420p", "-cpu-used", "6", "-row-mt", "1",
+            ]),
+            ImgFormat::Jpeg => args.add(["-c:v", "mjpeg", "-q:v", &q, "-pix_fmt", "yuvj420p", "-update", "1"]),
+            ImgFormat::Png => args.add(["-c:v", "png", "-update", "1"]),
+        };
+        let args = if s.img_strip { args.add(["-map_metadata", "-1"]) } else { args };
+        Ok(args.add(["-frames:v", "1"]).write(output, 0.0))
     }
 
     fn stages(&self, output: &Path, squeeze: Squeeze) -> Result<Vec<Stage>, String> {
@@ -615,7 +607,7 @@ impl<'a> Loop<'a> {
         let args = match s.gif_format {
             GifFormat::Webp => args.add([
                 "-c:v", "libwebp", "-quality", &quality, "-compression_level", effort, "-loop", &times, "-an",
-                "-pix_fmt", "yuva420p",
+                "-pix_fmt", "yuva420p", "-f", "webp",
             ]),
             GifFormat::Mp4 => args.add([
                 "-c:v", "libx264", "-preset", "veryfast", "-crf", &crf, "-pix_fmt", "yuv420p", "-an",

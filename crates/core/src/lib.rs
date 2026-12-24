@@ -4,6 +4,7 @@
 pub mod config;
 pub mod convert;
 pub mod download;
+pub mod effects;
 pub mod errors;
 pub mod estimate;
 pub mod fetch;
@@ -13,6 +14,7 @@ pub mod grade;
 pub mod handoff;
 pub mod layers;
 pub mod media;
+pub mod mix;
 pub mod notes;
 pub mod options;
 pub mod plan;

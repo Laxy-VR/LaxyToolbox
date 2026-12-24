@@ -40,6 +40,7 @@ About 300 Rust packages are compiled into the app. The ones it uses directly:
 | **image** | reading and writing PNG | MIT or Apache 2.0 |
 | **rfd** | file dialogs | MIT |
 | **arboard** | the clipboard | MIT or Apache 2.0 |
+| **cpal** | playing sound in the audio editor | Apache 2.0 |
 | **opener** | opening files and showing them in their folder | MIT or Apache 2.0 |
 | **keepawake** | no sleep during a batch | MIT |
 | **zbus** (Linux), **windows** (Windows) | notifications and the taskbar | MIT; MIT or Apache 2.0 |
